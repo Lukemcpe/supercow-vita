@@ -8,6 +8,7 @@
  * atomics.
  */
 #include "s3e/s3e_internal.h"
+#if !SF_RELEASE
 #include "s3e/game.h"
 #include "platform/platform.h"
 
@@ -223,3 +224,4 @@ void sf_prof_frame(void)
         frames = slow = worst = 0;
     }
 }
+#endif

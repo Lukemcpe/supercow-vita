@@ -135,6 +135,8 @@ void sf_plat_gl_init(int width, int height)
     vglSetShaderCachePath("ux0:data/supercow/shader_cache");
     vglSetupRuntimeShaderCompiler(SHARK_OPT_UNSAFE, SHARK_ENABLE, SHARK_ENABLE, SHARK_ENABLE);
     vglInitExtended(0x100000, width, height, 0x1000000, SCE_GXM_MULTISAMPLE_NONE);
+    /* Supercow uses a 960x544 surface even on TV. Its pitch is 960 pixels. */
+    if (width == 960 && height == 544) vglSetDisplayCallback(sc_cursor_draw);
     s_gl_inited = 1;
 }
 
@@ -170,11 +172,8 @@ extern int sc_ime_is_active(void);
 void sf_plat_swap(void)
 {
     int ime_on = sc_ime_is_active();
-    if (ime_on) {
-        SceCommonDialogUpdateParam upd;
-        memset(&upd, 0, sizeof(upd));
-        sceCommonDialogUpdate(&upd);
-    }
+    /* vitaGL supplies the real render target to sceCommonDialogUpdate. */
+    if (ime_on) sc_cursor_suspend();
     vglSwapBuffers(ime_on ? GL_TRUE : GL_FALSE);
 }
 
@@ -189,15 +188,56 @@ void *sf_plat_gl_proc(const char *name)
     return vglGetProcAddress(name);
 }
 
+/* On a PS TV, use the first paired controller. Keep the system port as
+ * a fallback, never OR both samples (port 0 can mirror the same pad). */
+static int sc_read_pad(SceCtrlData *pad, int tv)
+{
+    static int port, last_port = -1;
+    static uint64_t refresh;
+    int result = 0, used = 0;
+    if (tv) {
+        uint64_t now = sf_plat_time_us();
+        if (now >= refresh) {
+            SceCtrlPortInfo info = {0};
+            port = 0;
+            if (sceCtrlGetControllerPortInfo(&info) >= 0) {
+                for (int i = 1; i <= 4; ++i) {
+                    if (info.port[i] == SCE_CTRL_TYPE_DS3 || info.port[i] == SCE_CTRL_TYPE_DS4) {
+                        port = i;
+                        break;
+                    }
+                }
+            }
+            refresh = now + 500000;
+        }
+        if (port) {
+            result = sceCtrlPeekBufferPositive2(port, pad, 1);
+            if (result > 0) used = port;
+            else { port = 0; refresh = now + 100000; }
+        }
+    }
+    if (!used) result = sceCtrlPeekBufferPositive(0, pad, 1);
+    if (result <= 0 || (pad->buttons & SCE_CTRL_INTERCEPTED)) return 0;
+    /* An empty sample during pairing would otherwise move both sticks
+     * all the way to the top left. */
+    if (tv && !pad->buttons && !(pad->lx | pad->ly | pad->rx | pad->ry)) return 0;
+    if (used != last_port) {
+        last_port = used;
+        LOGI("SC_PAD: tv=%d port=%d", tv, used);
+    }
+    return 1;
+}
+
 void sf_plat_input(sf_input *out)
 {
-    static int inited;
+    static int inited, tv;
     static const struct { uint32_t sce, sf; } map[] = {
         { SCE_CTRL_UP, SF_BTN_UP }, { SCE_CTRL_DOWN, SF_BTN_DOWN },
         { SCE_CTRL_LEFT, SF_BTN_LEFT }, { SCE_CTRL_RIGHT, SF_BTN_RIGHT },
         { SCE_CTRL_CROSS, SF_BTN_CROSS }, { SCE_CTRL_CIRCLE, SF_BTN_CIRCLE },
         { SCE_CTRL_SQUARE, SF_BTN_SQUARE }, { SCE_CTRL_TRIANGLE, SF_BTN_TRIANGLE },
-        { SCE_CTRL_LTRIGGER, SF_BTN_L }, { SCE_CTRL_RTRIGGER, SF_BTN_R },
+        { SCE_CTRL_LTRIGGER | SCE_CTRL_L1, SF_BTN_L },
+        { SCE_CTRL_RTRIGGER | SCE_CTRL_R1, SF_BTN_R },
         { SCE_CTRL_START, SF_BTN_START }, { SCE_CTRL_SELECT, SF_BTN_SELECT },
     };
     SceCtrlData pad;
@@ -205,20 +245,24 @@ void sf_plat_input(sf_input *out)
     unsigned i;
 
     if (!inited) {
+        tv = sceKernelIsPSVitaTV() == 1;
         sceCtrlSetSamplingMode(SCE_CTRL_MODE_ANALOG_WIDE);
+        if (tv) sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
         sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
         inited = 1;
     }
     memset(out, 0, sizeof(*out));
-    if (sceCtrlPeekBufferPositive(0, &pad, 1) > 0) {
+    if (sc_read_pad(&pad, tv)) {
         for (i = 0; i < sizeof(map) / sizeof(map[0]); i++)
             if (pad.buttons & map[i].sce)
                 out->buttons |= map[i].sf;
         out->lx = (int)pad.lx - 128;
         out->ly = (int)pad.ly - 128;
+        out->rx = (int)pad.rx - 128;
+        out->ry = (int)pad.ry - 128;
     }
 
-    /* The front panel reports 1920x1088; the surface is 960x544. */
+    /* Keep the PS TV system touch pointer available alongside front touch. */
     if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &touch, 1) > 0) {
         for (i = 0; i < touch.reportNum && i < SF_MAX_TOUCH / 2; i++) {
             out->touch[i].id = touch.report[i].id;

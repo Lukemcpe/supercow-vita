@@ -7,11 +7,8 @@
  * s3ePointerCallback: 0 BUTTON_EVENT, 1 MOTION_EVENT, 2 TOUCH_EVENT,
  * 3 TOUCH_MOTION_EVENT. Event structs as in s3ePointer.h.
  *
- * The game's fight controls are on-screen only, so physical controls are
- * turned into virtual touches (ids from VPAD_ID) on those controls: the
- * left stick / d-pad drags the joystick, face buttons hold the attack
- * buttons, L and R dash. Positions are read from <data>/controls.txt, which is written
- * with the defaults on first run so they can be tuned without a rebuild.
+ * Supercow accepts touches for movement, jump, look-down and pause. Detect
+ * the source of the input before turning physical controls into touches.
  */
 #include "s3e/s3e_internal.h"
 #include "platform/platform.h"
@@ -46,35 +43,13 @@ static int find_touch(const sf_input *in, int id)
 
 /* --- virtual touches ------------------------------------------------------ */
 
-#define VPAD_ID 200
 #define CONTROLS_VERSION 6
-#define CONTROLS_COMPATIBLE 2   /* older files had punch and kick swapped */
-#define CONTROLS_RANGED_FIXED 5 /* older files had guessed ranged and magic */
-
-/* Cross kicks, circle punches, square throws the ranged weapon, triangle
- * casts magic. punch, kick and the joystick are measured from the tutorial
- * dojo's HUD on the harness, at the Large controller scale that patches.c
- * forces. ranged and magic follow from the game's layout (0x4a417cfc, see
- * docs/RE_NOTES.md): 35 left and 117 up from kick and punch, in panel
- * units of 0.935 screen points. pause is an estimate. */
-enum { V_PUNCH, V_KICK, V_RANGED, V_MAGIC, V_PAUSE, V_NBUTTONS };
-static struct { const char *name; uint32_t btn; int x, y; } s_vbtn[V_NBUTTONS] = {
-    { "punch",  SF_BTN_CIRCLE,   883, 385 },
-    { "kick",   SF_BTN_CROSS,    800, 467 },
-    { "ranged", SF_BTN_SQUARE,   767, 358 },
-    { "magic",  SF_BTN_TRIANGLE, 850, 275 },
-    { "pause",  SF_BTN_START,    480,  40 },
-};
+#define CONTROLS_COMPATIBLE 2
+#define VPAD_ID 100
+#define CURSOR_ID (VPAD_ID + 5)   /* distinct from real fingers and the gameplay pad */
 static int s_joy_x = 137, s_joy_y = 405, s_joy_r = 65, s_deadzone = 40;
 
-/* L and R dash left and right. The game dashes on a double tap of the
- * joystick, so for four phases the stick is taken over: let go, tap, let
- * go, tap. Afterwards the stick is the player's again, so a stick still
- * held that way keeps moving. */
-#define DASH_PHASE_US 70000
-static int s_dash_dir;          /* -1 left, 1 right, 0 none */
-static uint64_t s_dash_start;
-static int s_touch_controls;   /* draw the on-screen fight controls */
+static int s_touch_controls;   /* legacy atlas option, independent of Supercow */
 static int s_cheats = 1;       /* cheats panel and unlimited energy (patches.c) */
 static int s_remove_online = 1; /* no online pop-ups (quests.c) */
 
@@ -107,39 +82,28 @@ static void save_controls(void)
 {
     char path[300];
     FILE *f;
-    int i;
 
     controls_path(path, sizeof(path));
     if (!(f = fopen(path, "w")))
         return;
-    fprintf(f, "# Shadow Fight 2 controls: screen points (960x544) the Vita\n"
-               "# buttons press. Delete this file to restore the defaults.\n"
+    fprintf(f, "# Supercow Vita controls (960x544)\n"
+               "# See config.txt for auto_controls and hide_arrows. SELECT changes FPS.\n"
                "version = %d\n"
-               "# 1 shows the on-screen fight controls, 0 hides them (the magic\n"
-               "# and ranged meters stay). SELECT toggles it at any time.\n"
-               "touch_controls = %d\n"
-               "# 1 turns the cheats on at the next launch: unlimited energy, and a\n"
-               "# button in the shop to a panel with coins, gems and a progress reset.\n"
-               "cheats = %d\n"
-               "# 1 stops the pop-ups that need the internet (from the next launch):\n"
-               "# offers, ads, Facebook, rate us, news, raid invitations.\n"
-               "remove_online = %d\n"
-               "# joystick = centre x, centre y, drag radius, stick deadzone (0-127)\n"
-               "joystick = %d %d %d %d\n",
-            CONTROLS_VERSION, s_touch_controls, s_cheats, s_remove_online, s_joy_x, s_joy_y, s_joy_r, s_deadzone);
-    for (i = 0; i < V_NBUTTONS; i++)
-        fprintf(f, "%s = %d %d\n", s_vbtn[i].name, s_vbtn[i].x, s_vbtn[i].y);
+               "# The fourth value is the left stick deadzone (0-127).\n"
+               "joystick = %d %d %d %d\n"
+               "# Legacy compatibility options\n"
+               "touch_controls = %d\ncheats = %d\nremove_online = %d\n",
+            CONTROLS_VERSION, s_joy_x, s_joy_y, s_joy_r, s_deadzone,
+            s_touch_controls, s_cheats, s_remove_online);
     fclose(f);
 }
 
-/* Reads controls.txt. A missing file, or one with the version 1 layout, is
- * replaced with the defaults; a compatible older one keeps its values and
- * is rewritten with the options added since. */
+/* Keep compatible legacy controls files as-is, including custom entries. */
 static void load_controls(void)
 {
-    char path[300], line[128], name[32];
+    char path[300], line[128];
     FILE *f;
-    int i, x, y, version = 0;
+    int x, y, version = 0;
 
     controls_path(path, sizeof(path));
     if ((f = fopen(path, "r"))) {
@@ -174,22 +138,12 @@ static void load_controls(void)
             continue;
         }
         if (sscanf(line, " joystick = %d %d %d %d", &x, &y, &r, &dz) == 4) {
-            s_joy_x = x; s_joy_y = y; s_joy_r = r; s_deadzone = dz;
+            s_joy_x = x; s_joy_y = y; s_joy_r = r; s_deadzone = dz < 0 ? 0 : dz > 127 ? 127 : dz;
             continue;
         }
-        if (sscanf(line, " %31[a-z_] = %d %d", name, &x, &y) == 3)
-            for (i = 0; i < V_NBUTTONS; i++)
-                if (!strcmp(name, s_vbtn[i].name) &&
-                    !(version < CONTROLS_RANGED_FIXED && (i == V_RANGED || i == V_MAGIC))) {
-                    s_vbtn[i].x = x;
-                    s_vbtn[i].y = y;
-                }
     }
     fclose(f);
-    if (version < CONTROLS_VERSION)
-        save_controls();
-    LOGI("controls: loaded %s (touch controls %s%s)", path, s_touch_controls ? "shown" : "hidden",
-         s_cheats ? ", cheats" : "");
+    LOGI("controls: loaded %s (deadzone=%d)", path, s_deadzone);
 }
 
 /* Loaded on first use: s3eFileOpen asks whether to hide the controls'
@@ -213,39 +167,100 @@ static void add_touch(sf_input *in, int id, int x, int y)
     }
 }
 
-/* The joystick touch goes down at the centre and is then dragged, so the
- * game sees a press followed by motion, as from a finger. */
 extern void sc_toggle_fps(void);
+extern void sc_ime_poll(void);
+extern int sc_ime_is_active(void);
 
-#include <psp2/vshbridge.h>
-static int sc_is_pstv(void)
+int sc_controls_hidden;
+static int sc_stick_dir;
+
+/* Only a fresh press or a deliberate drag changes modes. A held pad must
+ * not undo the first tap, and a stationary finger must not undo a button. */
+static void sc_input_source(const sf_input *in)
 {
-    static int v = -1;
-    if (v < 0) v = (vshSblAimgrIsDolce() != 0);
-    return v;
+    static int ready, auto_mode;
+    static sf_input fingers;
+    int dir = sc_stick_dir, release = s_deadzone * 3 / 4;
+    int touch = 0, physical, was_hidden;
+
+    if (!ready) {
+        auto_mode = sc_get_auto_controls();
+        sc_controls_hidden = sc_get_hide_arrows();
+        LOGI("SC_HUD: auto=%d hidden=%d", auto_mode, sc_controls_hidden);
+        ready = 1;
+    }
+    if (in->lx < -s_deadzone) dir = -1;
+    else if (in->lx > s_deadzone) dir = 1;
+    else if (dir * in->lx <= release) dir = 0;
+    physical = (dir && dir != sc_stick_dir) ||
+               (in->buttons & ~s_prev.buttons & ~SF_BTN_SELECT);
+    sc_stick_dir = dir;
+    if (!auto_mode) return;
+
+    for (int i = 0; i < in->touch_count; ++i) {
+        int j = find_touch(&fingers, in->touch[i].id);
+        if (j < 0) { touch = 1; break; }
+        int dx = in->touch[i].x - fingers.touch[j].x;
+        int dy = in->touch[i].y - fingers.touch[j].y;
+        if (dx * dx + dy * dy >= 64) { touch = 1; break; }
+    }
+    /* Keep a reference point across polls so slow drags also count. */
+    if (touch || physical || fingers.touch_count != in->touch_count)
+        fingers = *in;
+
+    was_hidden = sc_controls_hidden;
+    if (touch) sc_controls_hidden = 0;
+    else if (physical) sc_controls_hidden = 1;
+    if (was_hidden != sc_controls_hidden)
+        LOGI("SC_HUD: %s", sc_controls_hidden ? "pad -> hidden" : "touch -> shown");
 }
 
-static void add_virtual_touches(sf_input *in)
+static void add_virtual_touches(sf_input *in, int block_cross)
 {
     uint32_t b = in->buttons;
-    if ((b & SF_BTN_LEFT)  || in->lx < -s_deadzone) add_touch(in, 100,  65, 375);
-    if ((b & SF_BTN_RIGHT) || in->lx >  s_deadzone) add_touch(in, 101, 165, 375);
-    if (b & (SF_BTN_DOWN | SF_BTN_CIRCLE)) add_touch(in, 104, 495, 520);
-    if (b & SF_BTN_CROSS) add_touch(in, 102, 895, 365);
-    if (b & SF_BTN_START) add_touch(in, 103, 905,  52);
+    int dir = sc_stick_dir;
+    if (b & (SF_BTN_LEFT | SF_BTN_RIGHT))
+        dir = !!(b & SF_BTN_RIGHT) - !!(b & SF_BTN_LEFT);
+    if (dir < 0) add_touch(in, VPAD_ID,     65, 375);
+    if (dir > 0) add_touch(in, VPAD_ID + 1, 165, 375);
+    if (b & (SF_BTN_DOWN | SF_BTN_CIRCLE)) add_touch(in, VPAD_ID + 4, 495, 520);
+    if ((b & SF_BTN_CROSS) && !block_cross) add_touch(in, VPAD_ID + 2, 895, 365);
+    if (b & SF_BTN_START) add_touch(in, VPAD_ID + 3, 905,  52);
 }
 
 void sf_input_poll(void)
 {
+    static uint32_t ignore_buttons;
+    static int ignore_touch;
     sf_input in;
-    int i;
+    int i, x = 0, y = 0;
 
-    memset(&in, 0, sizeof(in));
     ensure_controls();
     sf_plat_input(&in);
-    /* Allow PS TV system touch pointer (L3/R3) in touch-only menus */
-    extern void sc_ime_poll(void); sc_ime_poll();
-    add_virtual_touches(&in);
+    int ime = sc_ime_is_active();
+    if (ime) {
+        sc_ime_poll();
+        /* The system may swallow the press but expose the held button
+         * after the dialog closes. Wait for release before accepting it. */
+        ignore_buttons = ~0u;
+        ignore_touch = 1;
+        memset(&in, 0, sizeof(in));
+        sc_stick_dir = 0;
+        sc_cursor_suspend();
+    } else {
+        ignore_buttons &= in.buttons;
+        in.buttons &= ~ignore_buttons;
+        if (!in.touch_count) ignore_touch = 0;
+        if (ignore_touch) in.touch_count = 0;
+    }
+    for (i = 0; i < in.touch_count; ++i)
+        if (in.touch[i].id >= VPAD_ID) in.touch[i].id += 6;
+    sc_input_source(&in);
+    if (!ime) {
+        int flags = sc_cursor_input(&in, in.buttons & ~s_prev.buttons, s_deadzone, &x, &y);
+        if (!(flags & SC_MENU_INPUT)) add_virtual_touches(&in, flags & SC_BLOCK_CROSS);
+        if (flags & SC_CURSOR_PRESS) add_touch(&in, CURSOR_ID, x, y);
+    }
     if ((in.buttons & SF_BTN_SELECT) && !(s_prev.buttons & SF_BTN_SELECT)) {
         sc_toggle_fps();
     }
@@ -257,7 +272,7 @@ void sf_input_poll(void)
                                         s_prev.touch[i].x, s_prev.touch[i].y };
             s3ePointerEvent bev = { 1, 0, ev.x, ev.y };
             fire(s_ptr_cb[2].fn, s_ptr_cb[2].ud, &ev);
-            if (s_prev.touch[i].id == 0)
+            if (s_prev.touch[i].id == 0 || s_prev.touch[i].id == CURSOR_ID)
                 fire(s_ptr_cb[0].fn, s_ptr_cb[0].ud, &bev);
         }
     }
@@ -269,13 +284,13 @@ void sf_input_poll(void)
             s3ePointerTouchEvent ev = { (uint32_t)in.touch[i].id, 1, in.touch[i].x, in.touch[i].y };
             s3ePointerEvent bev = { 1, 1, ev.x, ev.y };
             fire(s_ptr_cb[2].fn, s_ptr_cb[2].ud, &ev);
-            if (in.touch[i].id == 0)
+            if (in.touch[i].id == 0 || in.touch[i].id == CURSOR_ID)
                 fire(s_ptr_cb[0].fn, s_ptr_cb[0].ud, &bev);
         } else if (s_prev.touch[j].x != in.touch[i].x || s_prev.touch[j].y != in.touch[i].y) {
             s3ePointerTouchMotionEvent ev = { (uint32_t)in.touch[i].id, in.touch[i].x, in.touch[i].y };
             s3ePointerMotionEvent mev = { ev.x, ev.y };
             fire(s_ptr_cb[3].fn, s_ptr_cb[3].ud, &ev);
-            if (in.touch[i].id == 0)
+            if (in.touch[i].id == 0 || in.touch[i].id == CURSOR_ID)
                 fire(s_ptr_cb[1].fn, s_ptr_cb[1].ud, &mev);
         }
     }

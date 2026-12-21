@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 /* Error codes (s3eFileError): the subset the game can observe. */
@@ -390,10 +391,94 @@ static void make_parents(const char *path)
 static sf_file *sf_s3eFileOpen_(const char *name, const char *mode);
 static sf_file *open_raw(const char *name, const char *mode);
 
+/* The rotating transition in ui/gag.tga has a transparent star cutout,
+ * but some data packs bake its outer glow onto opaque black. Work on the
+ * private file buffer before the game converts or premultiplies pixels.
+ * Keep packet sizes, the original orientation, ID field and footer. */
+static int sc_star_tga(uint8_t *data, size_t size)
+{
+    if (size < 18 || data[1] || (data[2] != 2 && data[2] != 10) ||
+        data[16] != 32 || (data[17] & 0xcf) != 8) return 0;
+    unsigned w = data[12] | (data[13] << 8), h = data[14] | (data[15] << 8);
+    if (w != h || w < 16 || w > 4096) return 0;
+    unsigned total = w * h;
+    unsigned sample[] = { 0, w - 1, (h / 2) * w + w / 2, total - w, total - 1 };
+
+    /* Validate the entire packet stream and the four corners plus centre
+     * before writing. With uncompressed TGA this first pass is O(1). */
+    for (int apply = 0; apply <= 1; ++apply) {
+        size_t at = 18u + data[0];
+        unsigned next = 0;
+        for (unsigned pos = 0; pos < total; ) {
+            if (at >= size) return 0;
+            unsigned n = total, repeat = 0;
+            if (data[2] == 10) {
+                unsigned header = data[at++];
+                n = (header & 127) + 1;
+                repeat = header & 128;
+            }
+            unsigned stored = repeat ? 1 : n;
+            if (n > total - pos || stored > (size - at) / 4) return 0;
+            uint8_t *p = data + at;
+            if (!apply) {
+                while (next < 5 && sample[next] < pos + n) {
+                    const uint8_t *s = p + (repeat ? 0 : (sample[next] - pos) * 4);
+                    if (next == 2) {
+                        if (s[3] > 8) return 0;
+                    } else if (s[0] > 4 || s[1] > 4 || s[2] > 4 || s[3] != 255) {
+                        return 0;
+                    }
+                    ++next;
+                }
+            } else {
+                for (unsigned i = 0; i < stored; ++i, p += 4) {
+                    if (p[3] != 255) continue;
+                    if (p[0] <= 4 && p[1] <= 4 && p[2] <= 4) {
+                        p[3] = 0;
+                    } else if (!p[0] && p[1] == p[2] && p[1] < 192) {
+                        /* Only the yellow outer glow is baked on black.
+                         * Restore straight BGRA while keeping RGB * alpha
+                         * constant. Mixed colours belong to the outline. */
+                        p[3] = (p[1] * 255 + 96) / 192;
+                        p[1] = p[2] = 192;
+                    }
+                }
+            }
+            at += stored * 4;
+            pos += n;
+        }
+    }
+    return 1;
+}
+
+static sf_file *sc_open_star(const char *name)
+{
+    const char *base = name;
+    for (const char *p = name; *p; ++p)
+        if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
+    if (strcasecmp(base, "gag.tga")) return NULL;
+
+    sf_file *f = calloc(1, sizeof(*f));
+    if (!f) return NULL;
+    uint8_t *bytes = sf_file_load_raw(name, &f->mem_size);
+    if (!bytes) {
+        free(f);
+        return NULL;
+    }
+    int fixed = sc_star_tga(bytes, f->mem_size);
+    LOGI("SC_STAR: %s %s (%u bytes)", fixed ? "fixed" : "unchanged", name, (unsigned)f->mem_size);
+    (void)fixed;
+    f->kind = 3;
+    f->mem = bytes;
+    f->mem_owned = 1;
+    return f;
+}
+
 static sf_file *sf_s3eFileOpen(const char *name, const char *mode)
 {
     uint64_t t0 = sf_plat_time_us();
-    sf_file *f = sf_s3eFileOpen_(name, mode);
+    sf_file *f = name && mode && !is_writable_mode(mode) ? sc_open_star(name) : NULL;
+    if (!f) f = sf_s3eFileOpen_(name, mode);
     /* Creating and truncating files is what is slow on the memory card,
      * so opens for writing are counted with the writes. */
     sf_prof_add(is_writable_mode(mode) ? SF_PROF_WRITE : SF_PROF_FOPEN, sf_plat_time_us() - t0, 0);
@@ -401,38 +486,35 @@ static sf_file *sf_s3eFileOpen(const char *name, const char *mode)
 }
 
 /* Quest scripts are read edited (quests.c); everything else as is. */
-extern int sc_get_hide_arrows(void);
-static int sc_is_arrow_tex(const char *name)
-{
-    const char *base;
-    if (!name || !sc_get_hide_arrows()) return 0;
-    base = strrchr(name, '/');
-    base = base ? base + 1 : name;
-    return !strcasecmp(base, "button_control3_left.tga") ||
-           !strcasecmp(base, "button_control3_right.tga") ||
-           !strcasecmp(base, "button_control3_up.tga") ||
-           !strcasecmp(base, "button_control3lh.tga") ||
-           !strcasecmp(base, "button_control3rh.tga");
-}
-
 static sf_file *sf_s3eFileOpen_(const char *name, const char *mode)
 {
-    if (name && mode && !is_writable_mode(mode) && sc_is_arrow_tex(name)) {
-        static const uint8_t tga1x1[22] = {
-            0,0,2, 0,0,0,0,0, 0,0,0,0, 1,0,1,0, 32,0x08, 0,0,0,0
-        };
-        uint8_t *buf = (uint8_t *)malloc(sizeof(tga1x1));
-        sf_file *f;
-        if (buf && (f = calloc(1, sizeof(*f)))) {
-            memcpy(buf, tga1x1, sizeof(tga1x1));
-            f->kind = 3;
-            f->mem = buf;
-            f->mem_size = sizeof(tga1x1);
-            f->mem_owned = 1;
-            LOGI("hide_arrows: hid %s", name);
-            return f;
+    if (name && mode && !is_writable_mode(mode)) {
+        int id = sc_control_file(name);
+        if (id >= 0) {
+            static const uint8_t blank[22] = {
+                0,0,2, 0,0,0,0,0, 0,0,0,0, 1,0,1,0, 32,0x08, 0,0,0,0
+            };
+            int automatic = sc_get_auto_controls();
+            if (automatic || sc_get_hide_arrows()) {
+                sf_file *f = calloc(1, sizeof(*f));
+                if (!f) return open_raw(name, mode);
+                f->kind = 3;
+                if (!automatic) {
+                    f->mem = blank;
+                    f->mem_size = sizeof(blank);
+                    return f;
+                }
+                /* open_raw also resolves packed assets. Reuse the bytes for
+                 * the actual open so there is no second archive decode. */
+                f->mem = sf_file_load_raw(name, &f->mem_size);
+                if (f->mem) {
+                    f->mem_owned = 1;
+                    sc_control_image(id, f->mem, f->mem_size);
+                    return f;
+                }
+                free(f);
+            }
         }
-        free(buf);
     }
     if (name && mode && !is_writable_mode(mode) && sf_quests_wants(name)) {
         uint32_t size = 0;
@@ -465,6 +547,7 @@ static sf_file *open_raw(const char *name, const char *mode)
         const uint8_t *data = sf_ui_asset(name, &size);
         if (data) {
             f = calloc(1, sizeof(*f));
+            if (!f) return NULL;
             f->kind = 3;
             f->mem = data;
             f->mem_size = size;
@@ -517,6 +600,12 @@ static sf_file *open_raw(const char *name, const char *mode)
             if (h) {
                 sf_prof_add(SF_PROF_OPEN_PACKS, sf_plat_time_us() - t0, 0);
                 f = calloc(1, sizeof(*f));
+                if (!f) {
+                    ufs_lock();
+                    s_userfs[i].close(h);
+                    ufs_unlock();
+                    return NULL;
+                }
                 f->kind = 2;
                 f->ufs = &s_userfs[i];
                 f->uh = h;
@@ -558,6 +647,7 @@ static sf_file *open_raw(const char *name, const char *mode)
             return NULL;
         }
         f = calloc(1, sizeof(*f));
+        if (!f) { fclose(fp); return NULL; }
         f->fp = fp;
         if (is_writable_mode(mode)) {
             /* newlib's default buffer is tiny and the game writes its saves
@@ -714,7 +804,7 @@ static uint32_t buffered_read(sf_file *f, uint8_t *dst, uint32_t len)
 static uint32_t sf_s3eFileRead(void *buf, uint32_t size, uint32_t count, sf_file *f)
 {
     uint32_t n;
-    if (!f || !buf || !size)
+    if (!f || !buf || !size || !count || count > UINT32_MAX / size)
         return 0;
     switch (f->kind) {
     case 1:

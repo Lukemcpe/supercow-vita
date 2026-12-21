@@ -48,6 +48,7 @@ void sf_plat_audio_start(int rate, sf_audio_fill fill);
 typedef struct sf_input {
     uint32_t buttons;
     int lx, ly;              /* left stick, -128..127, 0 = centred */
+    int rx, ry;              /* right stick, same range */
     int touch_count;
     struct { int id, x, y; } touch[SF_MAX_TOUCH];
 } sf_input;
@@ -58,5 +59,13 @@ enum {
     SF_BTN_START = 1 << 10, SF_BTN_SELECT = 1 << 11,
 };
 void sf_plat_input(sf_input *out);
+
+/* Menu cursor. The display thread only sees a packed, immutable snapshot. */
+void sc_cursor_draw(void *framebuf);
+void sc_cursor_track(const char *path);
+void sc_cursor_hud_frame(int buttons_drawn);
+void sc_cursor_suspend(void);
+enum { SC_MENU_INPUT = 1, SC_CURSOR_PRESS = 2, SC_BLOCK_CROSS = 4 };
+int sc_cursor_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y);
 
 #endif

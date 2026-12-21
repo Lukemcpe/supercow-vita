@@ -79,12 +79,90 @@ typedef unsigned int GLuint;
 typedef int GLsizei;
 TIMED(glCompileShader, SF_PROF_SHADER, (GLuint s), (s), (GLuint))
 TIMED(glLinkProgram, SF_PROF_LINK, (GLuint p), (p), (GLuint))
-TIMED(glTexSubImage2D, SF_PROF_TEXTURE,
-      (GLenum t, GLint l, GLint x, GLint y, GLsizei w, GLsizei h, GLenum f, GLenum ty, const void *d),
-      (t, l, x, y, w, h, f, ty, d), (GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *))
-TIMED(glCompressedTexImage2D, SF_PROF_TEXTURE,
-      (GLenum t, GLint l, GLenum fi, GLsizei w, GLsizei h, GLint b, GLsizei sz, const void *d),
-      (t, l, fi, w, h, b, sz, d), (GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *))
+/* Track the game's own unit-0 sprite draws. Switching source never
+ * reallocates GPU memory or edits a texture, and hit testing stays live. */
+#define MAX_TEX_NAMES 8192
+#define SC_GL_TEXTURE_2D 0x0de1u
+#define SC_GL_TEXTURE0 0x84c0u
+#define SC_GL_UNITS 32
+static GLuint sc_bound_tex[SC_GL_UNITS];
+static unsigned sc_unit;
+static struct { uint16_t w, h; uint8_t button; } sc_tex[MAX_TEX_NAMES];
+
+static void t_glActiveTexture(GLenum unit)
+{
+    static void (*fn)(GLenum);
+    if (!fn) fn = (void (*)(GLenum))gl_proc("glActiveTexture");
+    if (fn) {
+        fn(unit);
+        if (unit - SC_GL_TEXTURE0 < SC_GL_UNITS) sc_unit = unit - SC_GL_TEXTURE0;
+    }
+}
+
+static int sc_buttons_drawn;
+
+static int hide_draw(void)
+{
+    GLuint id = sc_bound_tex[0];
+    if (id >= MAX_TEX_NAMES || !sc_tex[id].button) return 0;
+    sc_buttons_drawn = 1;
+    if (!sc_controls_hidden) return 0;
+#if !SF_RELEASE
+    static unsigned logged;
+    unsigned bit = 1u << sc_tex[id].button;
+    if (!(logged & bit)) {
+        logged |= bit;
+        LOGI("SC_HUD: skipped draw button=%d tex=%u", (int)sc_tex[id].button, (unsigned)id);
+    }
+#endif
+    return 1;
+}
+
+static void sc_track_image(GLenum target, GLint level, GLint x, GLint y,
+                           GLsizei w, GLsizei h, GLenum f, GLenum ty,
+                           const void *data, int sub)
+{
+    GLuint id = sc_bound_tex[sc_unit];
+    if (target != SC_GL_TEXTURE_2D || level || !id || id >= MAX_TEX_NAMES) return;
+    sc_tex[id].button = 0;
+    if (!sub) {
+        sc_tex[id].w = w > 0 && w <= 512 ? w : 0;
+        sc_tex[id].h = h > 0 && h <= 512 ? h : 0;
+    }
+    /* Never hide a whole atlas because a single subrectangle matched. */
+    if (x || y || w != sc_tex[id].w || h != sc_tex[id].h || !data) return;
+    int button = sc_control_match(w, h, f, ty, data);
+    if (button) {
+        sc_tex[id].button = button;
+        LOGI("SC_HUD: matched button=%d tex=%u %dx%d", button, (unsigned)id, w, h);
+    }
+}
+
+static void t_glTexSubImage2D(GLenum t, GLint l, GLint x, GLint y, GLsizei w,
+                              GLsizei h, GLenum f, GLenum ty, const void *d)
+{
+    static void (*fn)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *);
+    if (!fn) fn = (void (*)(GLenum, GLint, GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, const void *))
+                  gl_proc("glTexSubImage2D");
+    if (!fn) return;
+    uint64_t t0 = sf_plat_time_us();
+    sc_track_image(t, l, x, y, w, h, f, ty, d, 1);
+    fn(t, l, x, y, w, h, f, ty, d);
+    sf_prof_add(SF_PROF_TEXTURE, sf_plat_time_us() - t0, 0);
+}
+
+static void t_glCompressedTexImage2D(GLenum t, GLint l, GLenum fi, GLsizei w,
+                                    GLsizei h, GLint b, GLsizei sz, const void *d)
+{
+    static void (*fn)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *);
+    if (!fn) fn = (void (*)(GLenum, GLint, GLenum, GLsizei, GLsizei, GLint, GLsizei, const void *))
+                  gl_proc("glCompressedTexImage2D");
+    if (!fn) return;
+    uint64_t t0 = sf_plat_time_us();
+    sc_track_image(t, l, 0, 0, w, h, 0, 0, NULL, 0);
+    fn(t, l, fi, w, h, b, sz, d);
+    sf_prof_add(SF_PROF_TEXTURE, sf_plat_time_us() - t0, 0);
+}
 
 /* --- scissor box ----------------------------------------------------------
  * The game saves and restores the scissor rectangle with
@@ -338,6 +416,7 @@ static void t_glDrawArrays(GLenum mode, GLint first, GLint count)
     static void (*fn)(GLenum, GLint, GLint);
     if (!fn)
         fn = (void (*)(GLenum, GLint, GLint))gl_proc("glDrawArrays");
+    if (hide_draw()) return;
     resolve_attribs();
     sf_prof_add(SF_PROF_DRAW, 0, 0);
     if (fn)
@@ -349,6 +428,7 @@ static void t_glDrawElements(GLenum mode, GLint count, GLenum type, const void *
     static void (*fn)(GLenum, GLint, GLenum, const void *);
     if (!fn)
         fn = (void (*)(GLenum, GLint, GLenum, const void *))gl_proc("glDrawElements");
+    if (hide_draw()) return;
     resolve_attribs();
     sf_prof_add(SF_PROF_DRAW, 0, 0);
     if (s_bound_element) {
@@ -377,6 +457,10 @@ static int s_ntrace;
 
 void *sf_gl_trace(const char *name, void *fn)
 {
+#if SF_RELEASE
+    /* No logging in public builds. Avoid a thunk and glGetError per call. */
+    return fn;
+#endif
     if (!strcmp(name, "glGetError") || s_ntrace >= TRACE_MAX)
         return fn;
     s_trace_name[s_ntrace] = strdup(name);   /* the loader's copy is reused */
@@ -441,6 +525,7 @@ static void t_glTexImage2D(GLenum t, GLint l, GLint fi, GLsizei w, GLsizei h, GL
     if (!fn)
         return;
     t0 = sf_plat_time_us();
+    sc_track_image(t, l, 0, 0, w, h, f, ty, d, 0);
     alt = sf_hud_tex_image(l, w, h, f, ty, d);
     fn(t, l, fi, w, h, b, f, ty, alt ? alt : d);
     sf_prof_add(SF_PROF_TEXTURE, sf_plat_time_us() - t0, 0);
@@ -451,7 +536,6 @@ static void t_glTexImage2D(GLenum t, GLint l, GLint fi, GLsizei w, GLsizei h, GL
  * glGenTextures; vitaGL would then hand the same name out again. Every
  * name generated is marked, and the first bind of an unmarked one is
  * logged, as is a name generated twice without a delete in between. */
-#define MAX_TEX_NAMES 8192
 static uint8_t s_tex_state[MAX_TEX_NAMES];   /* 1 generated, 2 reported */
 
 static void t_glGenTextures(GLint n, GLuint *ids)
@@ -495,6 +579,7 @@ static void t_glBindTexture(GLenum target, GLuint tex)
         fn = (void (*)(GLenum, GLuint))gl_proc("glBindTexture");
         looked = 1;
     }
+    if (fn && target == SC_GL_TEXTURE_2D) sc_bound_tex[sc_unit] = tex;
     sf_hud_tex_bound(tex);
     if (tex && tex < MAX_TEX_NAMES && !s_tex_state[tex]) {
         s_tex_state[tex] = 2;
@@ -515,9 +600,14 @@ static void t_glDeleteTextures(GLsizei n, const GLuint *ids)
     sf_hud_tex_deleted(n, ids);
     {
         GLsizei i;
-        for (i = 0; i < n; i++)
-            if (ids[i] < MAX_TEX_NAMES)
+        for (i = 0; i < n; i++) {
+            if (ids[i] < MAX_TEX_NAMES) {
                 s_tex_state[ids[i]] = 0;
+                memset(&sc_tex[ids[i]], 0, sizeof(sc_tex[0]));
+            }
+            for (unsigned u = 0; u < SC_GL_UNITS; ++u)
+                if (sc_bound_tex[u] == ids[i]) sc_bound_tex[u] = 0;
+        }
     }
     if (fn)
         fn(n, ids);
@@ -580,15 +670,17 @@ static EGLSurface s_cur_surf;
 
 void sf_gl_init(void)
 {
-    const unsigned char *(*get_string)(GLenum);
     if (s_gl_ready)
         return;
     sf_plat_gl_init(SF_SCREEN_W, SF_SCREEN_H);
     s_gl_ready = 1;
-    get_string = (const unsigned char *(*)(GLenum))sf_plat_gl_proc("glGetString");
+#if !SF_RELEASE
+    const unsigned char *(*get_string)(GLenum) =
+        (const unsigned char *(*)(GLenum))sf_plat_gl_proc("glGetString");
     LOGI("GL ready (%dx%d): %s / %s", SF_SCREEN_W, SF_SCREEN_H,
          get_string ? (const char *)get_string(0x1F01) : "?",
          get_string ? (const char *)get_string(0x1F02) : "?");
+#endif
 }
 
 static EGLDisplay sf_eglGetDisplay(void *native) { (void)native; return DPY; }
@@ -709,6 +801,8 @@ static unsigned sf_eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
     static unsigned frames;
     uint64_t t0 = sf_plat_time_us();
+    sc_cursor_hud_frame(sc_buttons_drawn);
+    sc_buttons_drawn = 0;
     sf_plat_swap();
     sf_prof_add(SF_PROF_SWAP, sf_plat_time_us() - t0, 0);
     sf_prof_frame();
@@ -752,6 +846,7 @@ const sf_export sf_exports_gl[] = {
     { "glTexImage2D", (void *)t_glTexImage2D },
     { "glTexParameteri", (void *)t_glTexParameteri },
     { "glDeleteTextures", (void *)t_glDeleteTextures },
+    { "glActiveTexture", (void *)t_glActiveTexture },
     { "glBindTexture", (void *)t_glBindTexture },
     { "glGenTextures", (void *)t_glGenTextures },
     { "glTexSubImage2D", (void *)t_glTexSubImage2D },
