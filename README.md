@@ -4,8 +4,6 @@ PS Vita port wrapper for **Supercow** (originally by Nevosoft), built on top of 
 
 > **Note:** This repository contains **no copyrighted game assets or binaries**. You must supply your own legally obtained Android Paid game files.
 
-[Changelog in English and Russian](CHANGELOG.md)
-
 ## Features
 
 - Single universal VPK with **automatic PS Vita system language detection** (Russian / English)
