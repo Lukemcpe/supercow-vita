@@ -225,6 +225,8 @@ int main(void)
     SceUID thid;
     char s3e_path[300];
 
+    sceIoMkdir("ux0:data", 0777);
+    sceIoMkdir(sf_data_dir, 0777);
     sf_log_init();
     log_free_memory("at boot");
 
@@ -278,8 +280,13 @@ int main(void)
     sf_device_init(NULL);
 
     if (sf_s3e_load(&sf_game, s3e_path, SF_LOAD_ADDR,
-                    sf_import_resolve, sf_import_stub) < 0)
+                    sf_import_resolve, sf_import_stub) < 0) {
+#if SF_RELEASE
+        fatal("Could not load %s.\n\nRun the debug build for details.", s3e_path);
+#else
         fatal("Could not load %s.\n\nSee %s/debug.log for the reason.", s3e_path, sf_data_dir);
+#endif
+    }
     LOGI("%d imports left unresolved", sf_game.unresolved);
     log_free_memory("after mapping the game");
     sf_device_init(sf_game.config);

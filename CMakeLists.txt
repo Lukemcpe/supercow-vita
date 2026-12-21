@@ -23,7 +23,7 @@ set(VITA_VERSION "01.02")
 set(SF_LOG_HOST "255.255.255.255" CACHE STRING "PC IP that receives debug logs")
 set(SF_LOG_PORT "18194"         CACHE STRING "UDP port for debug logs")
 option(SF_VERBOSE_LOG "Compile in per-frame LOGV() output" OFF)
-option(SF_RELEASE "Public build: log to the memory card only, no network" OFF)
+option(SF_RELEASE "Public build without loader logs, UDP logging or frame profiling" OFF)
 
 set(CMAKE_C_STANDARD 99)
 add_compile_options(

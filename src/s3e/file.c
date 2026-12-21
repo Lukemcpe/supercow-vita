@@ -390,6 +390,9 @@ static void make_parents(const char *path)
 
 static sf_file *sf_s3eFileOpen_(const char *name, const char *mode);
 static sf_file *open_raw(const char *name, const char *mode);
+static int32_t sf_s3eFileClose(sf_file *f);
+static int32_t sf_s3eFileGetSize(sf_file *f);
+static void *load(sf_file *f, uint32_t *size);
 
 /* The rotating transition in ui/gag.tga has a transparent star cutout,
  * but some data packs bake its outer glow onto opaque black. Work on the
@@ -453,6 +456,14 @@ static int sc_star_tga(uint8_t *data, size_t size)
 
 static sf_file *sc_open_star(const char *name)
 {
+    /* The game opens the same packed transition several times in a row.
+     * Keep just one immutable copy for this process. Each reader still
+     * gets its own cursor. Loose files always follow the normal read path. */
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static const sf_userfs *owner;
+    static const uint8_t *cached;
+    static uint32_t cached_size;
+    static char key[128];
     const char *base = name;
     for (const char *p = name; *p; ++p)
         if (*p == '/' || *p == '\\' || *p == ':') base = p + 1;
@@ -460,17 +471,44 @@ static sf_file *sc_open_star(const char *name)
 
     sf_file *f = calloc(1, sizeof(*f));
     if (!f) return NULL;
-    uint8_t *bytes = sf_file_load_raw(name, &f->mem_size);
+    sf_file *raw = open_raw(name, "rb");
+    if (!raw) { free(f); return NULL; }
+    f->kind = 3;
+    const sf_userfs *pack = raw->kind == 2 ? raw->ufs : NULL;
+    if (pack) {
+        int32_t size = sf_s3eFileGetSize(raw);
+        pthread_mutex_lock(&lock);
+        if (cached && pack == owner && size > 0 && (uint32_t)size == cached_size &&
+            !strcmp(key, name)) {
+            f->mem = cached;
+            f->mem_size = cached_size;
+        }
+        pthread_mutex_unlock(&lock);
+        if (f->mem) {
+            sf_s3eFileClose(raw);
+            return f;
+        }
+    }
+    uint8_t *bytes = load(raw, &f->mem_size);
     if (!bytes) {
         free(f);
         return NULL;
     }
     int fixed = sc_star_tga(bytes, f->mem_size);
     LOGI("SC_STAR: %s %s (%u bytes)", fixed ? "fixed" : "unchanged", name, (unsigned)f->mem_size);
-    (void)fixed;
-    f->kind = 3;
     f->mem = bytes;
     f->mem_owned = 1;
+    if (fixed && pack && f->mem_size <= 2u * 1024 * 1024 && strlen(name) < sizeof(key)) {
+        pthread_mutex_lock(&lock);
+        if (!cached) {
+            owner = pack;
+            memcpy(key, name, strlen(name) + 1);
+            cached_size = f->mem_size;
+            cached = bytes;
+            f->mem_owned = 0;
+        }
+        pthread_mutex_unlock(&lock);
+    }
     return f;
 }
 
@@ -1334,8 +1372,6 @@ int sf_file_md5(const char *name, char out[33])
     }
     return 0;
 }
-
-static void *load(sf_file *f, uint32_t *size);
 
 /* Read a whole game file (any drive or user filesystem) into a malloc'd
  * buffer, for shims that take a file name, like s3eAudioPlay. */
