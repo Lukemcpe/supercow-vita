@@ -15,13 +15,14 @@ include("$ENV{VITASDK}/share/vita.cmake" REQUIRED)
 
 set(VITA_APP_NAME  "Supercow")
 set(VITA_TITLEID   "SPCW00001")
-set(VITA_VERSION "01.02")
+set(VITA_VERSION "01.04")
 
 # --- tunables --------------------------------------------------------------
 # Where the game sends its live UDP log. Passed in by scripts/build.sh so the
 # PC's IP can change without editing sources.
 set(SF_LOG_HOST "255.255.255.255" CACHE STRING "PC IP that receives debug logs")
 set(SF_LOG_PORT "18194"         CACHE STRING "UDP port for debug logs")
+option(SF_LOG_UDP "Mirror debug output to UDP" OFF)
 option(SF_VERBOSE_LOG "Compile in per-frame LOGV() output" OFF)
 option(SF_RELEASE "Public build without loader logs, UDP logging or frame profiling" OFF)
 
@@ -39,6 +40,9 @@ add_compile_definitions(
   SF_LOG_HOST="${SF_LOG_HOST}"
   SF_LOG_PORT=${SF_LOG_PORT}
 )
+if(SF_LOG_UDP AND NOT SF_RELEASE)
+  add_compile_definitions(SF_LOG_UDP=1)
+endif()
 if(SF_VERBOSE_LOG)
   add_compile_definitions(SF_VERBOSE_LOG=1)
 endif()
@@ -64,12 +68,34 @@ file(GLOB SF_UI_ASSETS ${CMAKE_SOURCE_DIR}/src/assets/*.png)
 set_source_files_properties(${CMAKE_SOURCE_DIR}/src/s3e/ui_assets.S
   PROPERTIES OBJECT_DEPENDS "${SF_UI_ASSETS}")
 
-# vitaGL ships a C++ shader translator, so the final link must go through
+# FluxGL ships a C++ shader translator, so the final link must go through
 # the C++ driver even though the loader is C.
 set_target_properties(${PROJECT_NAME} PROPERTIES LINKER_LANGUAGE CXX)
 
+# vita-elf-create appends SCE module and import tables to the first LOAD
+# segment. Reserve 16 KiB before the Vita linker aligns the writable one.
+target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--defsym=__sce_headroom=0x4000")
+
+# FluxGL keeps the upstream header and archive names. Use only the
+# explicitly built archive, even when a separate vitaGL is in VitaSDK.
+set(SC_FLUXGL_DIR "" CACHE PATH "Path to a built FluxGL source tree")
+if(NOT SC_FLUXGL_DIR)
+  set(SC_FLUXGL_DIR "${CMAKE_SOURCE_DIR}/build-flux-deps/FluxGL")
+endif()
+if(NOT EXISTS "${SC_FLUXGL_DIR}/libvitaGL.a" OR NOT EXISTS "${SC_FLUXGL_DIR}/source/vitaGL.h")
+  message(FATAL_ERROR "Run bash scripts/prepare_fluxgl.sh before configuring Supercow")
+endif()
+file(STRINGS "${SC_FLUXGL_DIR}/source/vitaGL.h" SC_FLUX_API REGEX "vglApplyProfile")
+if(NOT SC_FLUX_API)
+  message(FATAL_ERROR "Missing FluxGL profile API in ${SC_FLUXGL_DIR}")
+endif()
+add_library(FluxGL STATIC IMPORTED)
+set_target_properties(FluxGL PROPERTIES IMPORTED_LOCATION "${SC_FLUXGL_DIR}/libvitaGL.a")
+target_include_directories(${PROJECT_NAME} BEFORE PRIVATE "${SC_FLUXGL_DIR}/source")
+message(STATUS "Supercow renderer: FluxGL (${SC_FLUXGL_DIR})")
+
 target_link_libraries(${PROJECT_NAME}
-  vitaGL
+  FluxGL
   vitashark
   SceShaccCgExt
   mathneon
@@ -102,7 +128,7 @@ target_link_libraries(${PROJECT_NAME}
 vita_create_self(eboot.bin ${PROJECT_NAME} UNSAFE)
 
 # ATTRIBUTE2=12 unlocks the extended memory budget. The 200 MB newlib heap
-# (src/main.c) plus the game image and vitaGL's pools do not fit in the
+# (src/main.c) plus the game image and FluxGL's pools do not fit in the
 # default one: newlib's heap block fails and the app exits at boot.
 set(VITA_MKSFOEX_FLAGS "${VITA_MKSFOEX_FLAGS} -d ATTRIBUTE2=12")
 
@@ -118,6 +144,10 @@ vita_create_vpk(Supercow.vpk ${VITA_TITLEID} eboot.bin
   FILE ${CMAKE_SOURCE_DIR}/licenses/GPL-3.0.txt   licenses/GPL-3.0.txt
   FILE ${CMAKE_SOURCE_DIR}/licenses/LGPL-3.0.txt  licenses/LGPL-3.0.txt
   FILE ${CMAKE_SOURCE_DIR}/licenses/LGPL-2.1.txt  licenses/LGPL-2.1.txt
+  FILE "${SC_FLUXGL_DIR}/CREDITS.md"                licenses/FluxGL/CREDITS.md
+  FILE "${SC_FLUXGL_DIR}/COPYING"                   licenses/FluxGL/COPYING
+  FILE "${SC_FLUXGL_DIR}/COPYING.LESSER"            licenses/FluxGL/COPYING.LESSER
+  FILE "${SC_FLUXGL_DIR}/VITARENDER-UNLICENSE.txt"  licenses/FluxGL/VITARENDER-UNLICENSE.txt
   FILE ${CMAKE_SOURCE_DIR}/licenses/math-neon.txt licenses/math-neon.txt
 )
 

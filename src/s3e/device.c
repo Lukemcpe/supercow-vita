@@ -111,6 +111,10 @@ static int sc_target_fps = 30; /* 30 or 60 */
 static int sc_tex_filter = 0;  /* 0 = default, 1 = linear, 2 = nearest */
 static int sc_hide_arrows = 0; /* initial state in automatic mode */
 static int sc_auto_controls = 1;
+static int sc_fire_particles = 50;
+static int sc_archive_cache_mb = 8;
+static int sc_vfp_math = 1;
+static int sc_interpolation = 1;
 
 static int sc_detect_sys_lang(void)
 {
@@ -144,7 +148,15 @@ static void sc_load_config(void)
                 "# Switch between physical and touch controls during play.\n"
                 "auto_controls = 1\n"
                 "# Initial state, or fixed visibility if auto_controls = 0.\n"
-                "hide_arrows = 0\n");
+                "hide_arrows = 0\n"
+                "# Accelerate the Paid build's software float routines on Vita.\n"
+                "vfp_math = 1\n"
+                "# Preserve the fractional render step during gameplay.\n"
+                "interpolation = 1\n"
+                "# Fire particle density in percent (25, 50, 75 or 100).\n"
+                "fire_particles = 50\n"
+                "# RAM cache for uploads.dz in MiB (0, 4 or 8).\n"
+                "archive_cache_mb = 8\n");
             fclose(f);
         }
         return;
@@ -164,6 +176,17 @@ static void sc_load_config(void)
                 int *v = !strcmp(key, "auto_controls") ? &sc_auto_controls : &sc_hide_arrows;
                 *v = value[0] == '1';
             }
+        } else if (!strcmp(key, "vfp_math")) {
+            if (!strcmp(value, "0") || !strcmp(value, "1")) sc_vfp_math = value[0] == '1';
+        } else if (!strcmp(key, "interpolation")) {
+            if (!strcmp(value, "0") || !strcmp(value, "1")) sc_interpolation = value[0] == '1';
+        } else if (!strcmp(key, "fire_particles")) {
+            if (!strcmp(value, "25") || !strcmp(value, "50") ||
+                !strcmp(value, "75") || !strcmp(value, "100"))
+                sc_fire_particles = atoi(value);
+        } else if (!strcmp(key, "archive_cache_mb")) {
+            if (!strcmp(value, "0") || !strcmp(value, "4") || !strcmp(value, "8"))
+                sc_archive_cache_mb = atoi(value);
         } else if (!strcmp(key, "filter")) {
             if (!strcmp(value, "linear")) sc_tex_filter = 1;
             else if (!strcmp(value, "nearest")) sc_tex_filter = 2;
@@ -176,12 +199,16 @@ static void sc_load_config(void)
 }
 int sc_get_tex_filter(void) { sc_load_config(); return sc_tex_filter; }
 int sc_get_auto_controls(void) { sc_load_config(); return sc_auto_controls; }
+int sc_get_fire_particles(void) { sc_load_config(); return sc_fire_particles; }
+int sc_get_archive_cache_mb(void) { sc_load_config(); return sc_archive_cache_mb; }
 int sc_get_hide_arrows(void) { sc_load_config(); return sc_hide_arrows; }
+int sc_get_vfp_math(void) { sc_load_config(); return sc_vfp_math; }
+int sc_get_interpolation(void) { sc_load_config(); return sc_interpolation; }
+int sc_get_language(void) { sc_load_config(); return sc_lang; }
 int sc_get_target_fps(void) { sc_load_config(); return sc_target_fps; }
 void sc_toggle_fps(void) {
     sc_load_config();
     sc_target_fps = (sc_target_fps == 60) ? 30 : 60;
-    extern void sc_apply_fps_patch(int fps); sc_apply_fps_patch(sc_target_fps);
     LOGI("FPS toggled -> %d", sc_target_fps);
 }
 
@@ -193,7 +220,6 @@ static int64_t sf_s3eDeviceYield(int32_t ms)
         sf_plat_sleep_us(ms > 0 ? (uint32_t)ms * 1000 : 0);
         return 0;
     }
-    if (sc_target_fps == 60) ms = 0;
     until = ms > 0 ? sf_time_ms() + (uint32_t)ms : 0;
     do {
         sf_input_poll();
@@ -208,6 +234,14 @@ static int64_t sf_s3eDeviceYield(int32_t ms)
         }
     } while (ms > 0 && sf_time_ms() < until);
     return 0;
+}
+
+/* Called only from the main loop, after swap and input queue consumption.
+ * Sample once, as close as possible to the next simulation step. */
+void sc_frame_yield(void)
+{
+    sf_plat_pace(sc_target_fps);
+    sf_s3eDeviceYield(0);
 }
 
 static int64_t sf_s3eDeviceYieldUntilEvent(int32_t ms)
@@ -545,6 +579,9 @@ static int sc_audio_port = -1;
 static volatile int sc_audio_run = 0;
 static SceUID sc_audio_th = -1;
 static stb_vorbis *sc_bgm_v = NULL;
+/* A single audio thread owns the borrowed decoder until it finishes
+ * this block. Replacement and stop never wait for a memory card read. */
+static stb_vorbis *sc_bgm_reading;
 static SceKernelLwMutexWork sc_audio_mtx;
 static int sc_audio_mtx_ok = 0;
 static volatile int sc_bgm_playing = 0;
@@ -553,92 +590,218 @@ static volatile float sc_bgm_vol = 0.8f;
 static volatile float sc_sfx_vol = 0.8f;
 static volatile int sc_bass_inited = 0;
 
-#define SC_MAX_SFX 128
-#define SC_SFX_VOICES 8
+#define SC_OUTPUT_RATE 44100
+/* Metadata only. Allow a complete locale plus the common sound effects.
+ * PCM is allocated on demand and released by SampleFree. */
+#define SC_MAX_SFX 512
+#define SC_SFX_VOICES 16
 typedef struct {
     int used;
     int16_t *pcm;
     int samples;
     int channels;
+    int rate;
 } sc_sfx_sample_t;
 typedef struct {
-    int active;
+    unsigned channel;
+    int active, loop;
     int sfx_id;
     int pos;
+    int phase;  /* fractional source frame in units of 1 / SC_OUTPUT_RATE */
     float vol;
-#if !SF_RELEASE
-    int play_idx;
-#endif
 } sc_sfx_voice_t;
 static sc_sfx_sample_t sc_sfx_bank[SC_MAX_SFX];
 static sc_sfx_voice_t sc_sfx_voices[SC_SFX_VOICES];
+/* A channel can be stopped, restarted or freed during mixing. Borrow
+ * PCM for one block and publish positions only to the original play. */
+typedef struct { int16_t *pcm; int retire, restarted; } sc_mix_pin_t;
+static sc_mix_pin_t sc_pins[SC_SFX_VOICES];
 #if !SF_RELEASE
-static int sc_map_trace_left;
+static int sc_map_trace_left, sc_live_samples, sc_loaded, sc_freed;
 #endif
+
+/* Hand stb only the first complete logical stream. In particular, a read
+ * beyond its last page must never become part of the next sound. */
+static int sc_ogg_size(const uint8_t *data, int limit)
+{
+    int at = 0;
+    if (!data || limit < 64) return 0;
+    while (limit - at >= 27) {
+        const uint8_t *p = data + at;
+        int segments = p[26], size = 27 + segments;
+        if (memcmp(p, "OggS", 4) || p[4] || size > limit - at) return 0;
+        for (int i = 0; i < segments; ++i) size += p[27 + i];
+        if (size > limit - at) return 0;
+        at += size;
+        if (p[5] & 4) return at;
+    }
+    return 0;
+}
 
 static int sc_sfx_add_ogg_mem(const uint8_t *data, int max_bytes)
 {
-    int i, slot = -1, err = 0, total_samples = 0, cap = 0, ch = 1;
-    stb_vorbis *v;
-    int16_t *pcm = NULL;
-    if (!data || max_bytes < 64) return 0;
-    if (!(data[0] == 'O' && data[1] == 'g' && data[2] == 'g' && data[3] == 'S')) return 0;
-    for (i = 0; i < SC_MAX_SFX; i++) {
-        if (!sc_sfx_bank[i].used) { slot = i; break; }
-    }
-    if (slot < 0) return 0;
-    v = stb_vorbis_open_memory(data, max_bytes, &err, NULL);
+    int err = 0, slot, bytes = sc_ogg_size(data, max_bytes);
+    if (!bytes) return 0;
+    stb_vorbis *v = stb_vorbis_open_memory(data, bytes, &err, NULL);
     if (!v) return 0;
-    ch = stb_vorbis_get_info(v).channels > 0 ? stb_vorbis_get_info(v).channels : 1;
-    if (ch > 2) ch = 2;
-    cap = 44100 * 10 * ch;
-    pcm = (int16_t *)malloc((size_t)cap * sizeof(int16_t));
-    if (!pcm) { stb_vorbis_close(v); return 0; }
-    while (total_samples + 2048 * ch <= cap) {
-        int got = stb_vorbis_get_samples_short_interleaved(v, ch, pcm + total_samples, 2048 * ch);
-        if (got <= 0) break;
-        total_samples += got * ch;
+    stb_vorbis_info info = stb_vorbis_get_info(v);
+    int ch = info.channels;
+    unsigned frames = stb_vorbis_stream_length_in_samples(v);
+    /* Bound the allocation in bytes, not seconds. Long mono dialogue and
+     * ambience fit without padding every small effect to ten seconds. */
+    if (ch < 1 || ch > 2 || info.sample_rate < 8000 || info.sample_rate > 96000 ||
+        !frames || frames > (4u * 1024 * 1024) / (sizeof(int16_t) * ch)) {
+        stb_vorbis_close(v);
+        return 0;
     }
+    int16_t *pcm = malloc((size_t)frames * ch * sizeof(*pcm));
+    int got = pcm ? stb_vorbis_get_samples_short_interleaved(v, ch, pcm, (int)frames * ch) : 0;
     stb_vorbis_close(v);
-    if (total_samples <= 0) { free(pcm); return 0; }
-    /* Retain only the decoded frames instead of ten seconds per effect. */
-    int16_t *trimmed = realloc(pcm, (size_t)total_samples * sizeof(*pcm));
-    if (trimmed) pcm = trimmed;
-    sc_sfx_bank[slot].used = 1;
-    sc_sfx_bank[slot].pcm = pcm;
-    sc_sfx_bank[slot].samples = total_samples / ch;
-    sc_sfx_bank[slot].channels = ch;
+    if (got <= 0) { free(pcm); return 0; }
+
+    /* Publish a complete sample under the same lock as playback. */
+    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
+    for (slot = 0; slot < SC_MAX_SFX; ++slot)
+        if (!sc_sfx_bank[slot].used) break;
+    if (slot < SC_MAX_SFX)
+        sc_sfx_bank[slot] = (sc_sfx_sample_t){1, pcm, got, ch, (int)info.sample_rate};
+#if !SF_RELEASE
+    if (slot < SC_MAX_SFX) { ++sc_live_samples; ++sc_loaded; }
+#endif
+    if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+    if (slot == SC_MAX_SFX) {
+        free(pcm);
+        LOGW("BASS: sample bank full");
+        return 0;
+    }
+    LOGV("BASS: load handle=%#x rate=%u frames=%d", 0x2000u + slot, info.sample_rate, got);
     return 0x2000 + slot;
 }
 
-static void sc_sfx_play_handle(uint32_t handle, float vol, int idx)
+/* The Paid game calls SampleGetChannel (5), sets attributes, calls
+ * ChannelPlay (8) and then polls ChannelIsActive (9) once per frame.
+ * Keep a distinct token per play so stale queries cannot track a recycled
+ * voice. This function runs with the mixer lock held. */
+static int sc_sfx_get_channel(int slot)
 {
-    int slot = (int)handle - 0x2000;
-    int i, free_v = 0;
-#if !SF_RELEASE
-    int trace;
-#endif
-    if (slot < 0 || slot >= SC_MAX_SFX || !sc_sfx_bank[slot].used) return;
-    if (vol < 0.0f) vol = 0.0f;
-    if (vol > 1.5f) vol = 1.5f;
-    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-    for (i = 0; i < SC_SFX_VOICES; i++) {
-        if (!sc_sfx_voices[i].active) { free_v = i; break; }
-        if (sc_sfx_voices[i].pos > sc_sfx_voices[free_v].pos) free_v = i;
+    static unsigned next = 0x4000;
+    sc_sfx_voice_t *choice = NULL;
+    if (!sc_sfx_bank[slot].used) return 0;
+    for (int i = 0; i < SC_SFX_VOICES; ++i) {
+        sc_sfx_voice_t *v = &sc_sfx_voices[i];
+        if (v->channel && v->sfx_id == slot) {
+            choice = v;
+            break;
+        }
+        if (!choice || !v->channel) {
+            choice = v;
+            continue;
+        }
+        if (!choice->channel) continue;
+        /* A burst of pickups should not cut off a long line just because
+         * it started first. Prefer a non-loop closest to its end, comparing
+         * the remaining duration at the two original sampling rates. */
+        if (choice->loop != v->loop) {
+            if (!v->loop) choice = v;
+            continue;
+        }
+        const sc_sfx_sample_t *a = &sc_sfx_bank[v->sfx_id];
+        const sc_sfx_sample_t *b = &sc_sfx_bank[choice->sfx_id];
+        if ((int64_t)(a->samples - v->pos) * b->rate <
+            (int64_t)(b->samples - choice->pos) * a->rate)
+            choice = v;
     }
-    sc_sfx_voices[free_v].sfx_id = slot;
-    sc_sfx_voices[free_v].pos = 0;
-    sc_sfx_voices[free_v].vol = vol;
+    if (next >= 0x7fffffffu) next = 0x4000;
+    *choice = (sc_sfx_voice_t){ .channel = next++, .sfx_id = slot, .vol = 0.9f };
+    return (int)choice->channel;
+}
+
+static int sc_sfx_command(int idx, uint32_t handle, uint32_t arg, uint32_t value)
+{
+    int result = 0;
+    int16_t *retired = NULL;
 #if !SF_RELEASE
-    sc_sfx_voices[free_v].play_idx = idx;
-    trace = sc_map_trace_left > 0;
-    if (trace) --sc_map_trace_left;
+    int trace = 0, sample = 0, frames = 0, rate = 0;
 #endif
-    sc_sfx_voices[free_v].active = 1;
+    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
+    if (handle >= 0x2000u && handle < 0x2000u + SC_MAX_SFX) {
+        int slot = (int)handle - 0x2000;
+        if (idx == 5) result = sc_sfx_get_channel(slot);
+        /* SampleFree (15) removes the sample. SampleStop (16) keeps it. */
+        if ((idx == 15 || idx == 16) && sc_sfx_bank[slot].used) {
+            for (int i = 0; i < SC_SFX_VOICES; ++i)
+                if (sc_sfx_voices[i].sfx_id == slot)
+                    sc_sfx_voices[i] = (sc_sfx_voice_t){0};
+            if (idx == 15) {
+                retired = sc_sfx_bank[slot].pcm;
+                /* One channel per sample (sc_sfx_get_channel). */
+                for (int i = 0; i < SC_SFX_VOICES; ++i) {
+                    if (sc_pins[i].pcm == retired) {
+                        sc_pins[i].retire = 1;
+                        retired = NULL;
+                        break;
+                    }
+                }
+                sc_sfx_bank[slot] = (sc_sfx_sample_t){0};
+#if !SF_RELEASE
+                --sc_live_samples;
+                ++sc_freed;
+#endif
+            }
+            result = 1;
+        }
+    } else if (handle >= 0x4000u) {
+        for (int i = 0; i < SC_SFX_VOICES; ++i) {
+            sc_sfx_voice_t *v = &sc_sfx_voices[i];
+            if (v->channel != handle) continue;
+            switch (idx) {
+            case 3:
+                /* Supercow passes percent volume and also a requested
+                 * frequency. Keep the OGG rate for localized dialogue. */
+                if (arg == 2) {
+                    float level;
+                    memcpy(&level, &value, sizeof(level));
+                    if (level >= 0 && level <= 100) v->vol = level * 0.009f;
+                }
+                result = 1;
+                break;
+            case 6:
+                if (value & 4) v->loop = (arg & 4) != 0;
+                result = v->loop ? 4 : 0;
+                break;
+            case 8:
+                if (arg || !v->active) {
+                    v->pos = v->phase = 0;
+                    if (sc_pins[i].pcm) sc_pins[i].restarted = 1;
+                }
+                v->active = result = 1;
+#if !SF_RELEASE
+                trace = sc_map_trace_left > 0;
+                if (trace) --sc_map_trace_left;
+                sample = v->sfx_id;
+                frames = sc_sfx_bank[sample].samples;
+                rate = sc_sfx_bank[sample].rate;
+#endif
+                break;
+            case 9: result = v->active; break;
+            case 11: *v = (sc_sfx_voice_t){0}; result = 1; break;
+            }
+            break;
+        }
+    }
     if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+    if (retired) free(retired);
 #if !SF_RELEASE
-    if (trace) LOGI("BASS_Map: new play idx=%d handle=%#x", idx, (unsigned)handle);
+    if (trace) LOGI("BASS_Map: play sample=%#x channel=%#x", 0x2000u + sample, (unsigned)handle);
+    /* A frame count and rate can be matched back to an archive entry.
+     * Log outside the audio lock and skip the bulk of short effects. */
+    if (rate && (rate != SC_OUTPUT_RATE || frames >= 2 * rate))
+        LOGV("SC_AUDIO: play sample=%#x channel=%#x frames=%d rate=%d",
+             0x2000u + sample, (unsigned)handle, frames, rate);
+    if (!result && (idx == 5 || idx == 8))
+        LOGW("SC_AUDIO: failed idx=%d handle=%#x", idx, (unsigned)handle);
 #endif
+    return result;
 }
 
 /* Changing music does not stop any SFX left over from the intro. Use the
@@ -646,66 +809,63 @@ static void sc_sfx_play_handle(uint32_t handle, float vol, int idx)
  * Preserve the sample bank and allow the map to play new sounds immediately. */
 static void sc_sfx_enter_map(void)
 {
-    int i;
-#if !SF_RELEASE
-    sc_sfx_voice_t previous[SC_SFX_VOICES];
-    int stopped = 0;
-#endif
     if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-    for (i = 0; i < SC_SFX_VOICES; ++i) {
-        if (!sc_sfx_voices[i].active) continue;
 #if !SF_RELEASE
-        previous[stopped++] = sc_sfx_voices[i];
+    int stopped = 0, live = sc_live_samples, loaded = sc_loaded, freed = sc_freed;
+    for (int i = 0; i < SC_SFX_VOICES; ++i) stopped += sc_sfx_voices[i].active;
+    sc_map_trace_left = 8;
 #endif
-        sc_sfx_voices[i].active = 0;
-    }
-#if !SF_RELEASE
-    sc_map_trace_left = SC_SFX_VOICES;
-#endif
+    memset(sc_sfx_voices, 0, sizeof(sc_sfx_voices));
     if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
-#if !SF_RELEASE
-    LOGI("BASS_Map: stopped=%d", stopped);
-    for (i = 0; i < stopped; ++i)
-        LOGI("BASS_Map: old play idx=%d handle=%#x pos=%d frames",
-             previous[i].play_idx, 0x2000u + previous[i].sfx_id, previous[i].pos);
-#endif
-}
-
-static void sc_sfx_stop_handle(uint32_t handle)
-{
-    int slot = (int)handle - 0x2000;
-    int i;
-    if (slot < 0 || slot >= SC_MAX_SFX) return;
-    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-    for (i = 0; i < SC_SFX_VOICES; i++) {
-        if (sc_sfx_voices[i].active && sc_sfx_voices[i].sfx_id == slot)
-            sc_sfx_voices[i].active = 0;
-    }
-    if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+    LOGI("BASS_Map: stopped=%d live=%d loaded=%d freed=%d", stopped, live, loaded, freed);
 }
 
 static void sc_sfx_mix_into(int16_t *dst, int frames)
 {
-    int v_idx, f;
+    sc_sfx_voice_t voices[SC_SFX_VOICES];
+    sc_sfx_sample_t samples[SC_SFX_VOICES];
+    int16_t *release[SC_SFX_VOICES];
+    int nrelease = 0;
     if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-    for (v_idx = 0; v_idx < SC_SFX_VOICES; v_idx++) {
-        sc_sfx_voice_t *vx = &sc_sfx_voices[v_idx];
-        sc_sfx_sample_t *sx;
+    float volume = sc_sfx_vol;
+    memcpy(voices, sc_sfx_voices, sizeof(voices));
+    for (int i = 0; i < SC_SFX_VOICES; ++i) {
+        if (!voices[i].active) continue;
+        samples[i] = sc_sfx_bank[voices[i].sfx_id];
+        sc_pins[i] = (sc_mix_pin_t){ .pcm = samples[i].pcm };
+    }
+    if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+
+    for (int i = 0; i < SC_SFX_VOICES; ++i) {
+        sc_sfx_voice_t *vx = &voices[i];
         if (!vx->active) continue;
-        sx = &sc_sfx_bank[vx->sfx_id];
+        const sc_sfx_sample_t *sx = &samples[i];
         if (!sx->used || !sx->pcm || vx->pos >= sx->samples) {
             vx->active = 0;
             continue;
         }
-        for (f = 0; f < frames && vx->pos < sx->samples; f++, vx->pos++) {
-            float l = 0.0f, r = 0.0f;
+        float gain = vx->vol * volume;
+        for (int f = 0; f < frames && vx->pos < sx->samples; ++f) {
+            const int16_t *p = sx->pcm + vx->pos * sx->channels;
+            float l = p[0], r = p[sx->channels - 1];
             int mix_l, mix_r;
-            if (sx->channels == 1) {
-                l = r = sx->pcm[vx->pos] * vx->vol * sc_sfx_vol;
-            } else {
-                l = sx->pcm[vx->pos * 2] * vx->vol * sc_sfx_vol;
-                r = sx->pcm[vx->pos * 2 + 1] * vx->vol * sc_sfx_vol;
+            if (vx->phase && vx->pos + 1 < sx->samples) {
+                float t = (float)vx->phase / SC_OUTPUT_RATE;
+                l += (p[sx->channels] - l) * t;
+                r += (p[2 * sx->channels - 1] - r) * t;
             }
+            l *= gain;
+            r *= gain;
+            /* Keep the remainder across output blocks. No pitch change
+             * for 22.05 kHz speech, no floating-point position drift. */
+            if (sx->rate == SC_OUTPUT_RATE) {
+                ++vx->pos;
+            } else {
+                vx->phase += sx->rate;
+                vx->pos += vx->phase / SC_OUTPUT_RATE;
+                vx->phase %= SC_OUTPUT_RATE;
+            }
+            if (vx->loop && vx->pos >= sx->samples) vx->pos %= sx->samples;
             mix_l = (int)dst[f * 2] + (int)l;
             mix_r = (int)dst[f * 2 + 1] + (int)r;
             if (mix_l > 32767) mix_l = 32767; else if (mix_l < -32768) mix_l = -32768;
@@ -715,7 +875,57 @@ static void sc_sfx_mix_into(int16_t *dst, int frames)
         }
         if (vx->pos >= sx->samples) vx->active = 0;
     }
+
+    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
+    for (int i = 0; i < SC_SFX_VOICES; ++i) {
+        sc_mix_pin_t pin = sc_pins[i];
+        if (!pin.pcm) continue;
+        sc_pins[i] = (sc_mix_pin_t){0};
+        if (pin.retire) release[nrelease++] = pin.pcm;
+        sc_sfx_voice_t *live = &sc_sfx_voices[i];
+        if (pin.restarted || !live->active || live->channel != voices[i].channel) continue;
+        if (!voices[i].active) *live = (sc_sfx_voice_t){0};
+        else {
+            live->pos = voices[i].pos;
+            live->phase = voices[i].phase;
+        }
+    }
     if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+    for (int i = 0; i < nrelease; ++i) free(release[i]);
+}
+
+/* Under sc_audio_mtx. A detached decoder still in use will be closed by
+ * sc_bgm_decode after its read. It can never be handed to a new track. */
+static stb_vorbis *sc_bgm_replace(stb_vorbis *next)
+{
+    stb_vorbis *old = sc_bgm_v;
+    sc_bgm_v = next;
+    sc_bgm_playing = 0;
+    return old == sc_bgm_reading ? NULL : old;
+}
+
+static int sc_bgm_decode(int16_t *buf)
+{
+    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
+    stb_vorbis *v = sc_bgm_playing ? sc_bgm_v : NULL;
+    sc_bgm_reading = v;
+    if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+    if (!v) return 0;
+
+    int n = stb_vorbis_get_samples_short_interleaved(v, 2, buf, 2048 * 2);
+    if (n <= 0 && sc_bgm_loop) {
+        stb_vorbis_seek_start(v);
+        n = stb_vorbis_get_samples_short_interleaved(v, 2, buf, 2048 * 2);
+    }
+
+    if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
+    int detached = sc_bgm_v != v;
+    sc_bgm_reading = NULL;
+    if (detached || !sc_bgm_playing) n = 0;
+    else if (n <= 0) sc_bgm_playing = 0;
+    if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+    if (detached) stb_vorbis_close(v);
+    return n;
 }
 
 static int sc_bass_audio_thread(SceSize args, void *argp)
@@ -727,20 +937,7 @@ static int sc_bass_audio_thread(SceSize args, void *argp)
         /* Keep the submitted block intact until the next output call. */
         int16_t *buf = blocks[next];
         next ^= 1;
-        int n = 0;
-        if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-        if (sc_bgm_playing && sc_bgm_v) {
-            n = stb_vorbis_get_samples_short_interleaved(sc_bgm_v, 2, buf, 2048 * 2);
-            if (n <= 0) {
-                if (sc_bgm_loop && sc_bgm_v) {
-                    stb_vorbis_seek_start(sc_bgm_v);
-                    n = stb_vorbis_get_samples_short_interleaved(sc_bgm_v, 2, buf, 2048 * 2);
-                } else {
-                    sc_bgm_playing = 0;
-                }
-            }
-        }
-        if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
+        int n = sc_bgm_decode(buf);
         if (n > 0) {
             int i; float v = sc_bgm_vol;
             if (v < 0.0f) v = 0.0f;
@@ -762,19 +959,32 @@ static int sc_bass_real(int idx, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
     (void)r3;
     if (idx == 0) {
         if (!sc_bass_inited) {
-            sc_bass_inited = 1;
-            sc_audio_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, 2048, 44100, SCE_AUDIO_OUT_MODE_STEREO);
+            if (!sc_audio_mtx_ok) {
+                if (sceKernelCreateLwMutex(&sc_audio_mtx, "sc_amtx", 0, 0, NULL) < 0) {
+                    LOGW("BASS_Init: cannot create mixer lock");
+                    return 0;
+                }
+                sc_audio_mtx_ok = 1;
+            }
+            sc_audio_port = sceAudioOutOpenPort(SCE_AUDIO_OUT_PORT_TYPE_BGM, 2048, SC_OUTPUT_RATE, SCE_AUDIO_OUT_MODE_STEREO);
             if (sc_audio_port >= 0) {
                 int vol[2] = { SCE_AUDIO_VOLUME_0DB, SCE_AUDIO_VOLUME_0DB };
                 sceAudioOutSetVolume(sc_audio_port, SCE_AUDIO_VOLUME_FLAG_L_CH | SCE_AUDIO_VOLUME_FLAG_R_CH, vol);
-                if (!sc_audio_mtx_ok && sceKernelCreateLwMutex(&sc_audio_mtx, "sc_amtx", 0, 0, NULL) >= 0) sc_audio_mtx_ok = 1;
                 sc_audio_run = 1;
                 sc_audio_th = sceKernelCreateThread("sc_audio", sc_bass_audio_thread, 0x10000100, 0x20000, 0, 0x00040000 /* SCE_KERNEL_CPU_MASK_USER_2 */, NULL);
-                if (sc_audio_th >= 0) sceKernelStartThread(sc_audio_th, 0, NULL);
+                if (sc_audio_th >= 0 && sceKernelStartThread(sc_audio_th, 0, NULL) >= 0) {
+                    sc_bass_inited = 1;
+                } else {
+                    sc_audio_run = 0;
+                    if (sc_audio_th >= 0) sceKernelDeleteThread(sc_audio_th);
+                    sc_audio_th = -1;
+                    sceAudioOutReleasePort(sc_audio_port);
+                    sc_audio_port = -1;
+                }
             }
             LOGI("BASS_Init: port=%d th=%d", sc_audio_port, (int)sc_audio_th);
         }
-        return 1;
+        return sc_bass_inited;
     }
     if (idx == 24) {
         if (r0 == 4) return (int)(sc_sfx_vol * 10000.0f);
@@ -791,7 +1001,6 @@ static int sc_bass_real(int idx, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
         else if ((r0 == 5 || r0 == 6) && r1 != last5) { last5 = r1; LOGI("BASS_SetConfig BGM -> %.2f", sc_bgm_vol); }
         return 1;
     }
-    if (idx == 3) return 1;
     if (idx == 7) {
         const char *rel = (r0 >= 0x81000000u && r0 < 0x99000000u) ? (const char *)r0 : NULL;
         if (rel && rel[0]) {
@@ -804,49 +1013,58 @@ static int sc_bass_real(int idx, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t
             if (v) {
                 stb_vorbis *old;
                 if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-                old = sc_bgm_v;
-                sc_bgm_v = v;
-                sc_bgm_playing = 1;
+                old = sc_bgm_replace(v); /* ChannelPlay follows StreamCreateFile. */
                 if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
                 if (old) stb_vorbis_close(old);
-                LOGI("BASS_Stream: playing %s", full);
+                LOGI("BASS_Stream: opened %s", full);
                 return 0x1001;
             }
             LOGW("BASS_Stream: failed %s (err=%d)", full, err);
         }
         return 0;
     }
-    if (idx == 14) {
-        if (r0 >= 0x81000000u && r0 < 0x99000000u) {
-            uint32_t max_len = 0x99000000u - r0;
-            if (max_len > 2u * 1024u * 1024u) max_len = 2u * 1024u * 1024u;
-            int h = sc_sfx_add_ogg_mem((const uint8_t *)(uintptr_t)r0, (int)max_len);
-            if (h) return h;
-        }
-        return 0;
-    }
-    if ((idx == 5 || idx == 8 || idx == 9 || idx == 15) && r0 >= 0x2000u && r0 < (0x2000u + SC_MAX_SFX)) {
-        sc_sfx_play_handle(r0, 0.9f, idx);
-        return 1;
-    }
-    if ((idx == 5 || idx == 15) && r1 >= 0x2000u && r1 < (0x2000u + SC_MAX_SFX)) {
-        sc_sfx_play_handle(r1, 0.9f, idx);
-        return 1;
-    }
-    if (idx == 9 || ((idx == 10 || idx == 11) && r0 == 0x1001)) {
+    if (r0 == 0x1001 && idx >= 8 && idx <= 11) {
         stb_vorbis *old = NULL;
+        int result = 0;
         if (sc_audio_mtx_ok) sceKernelLockLwMutex(&sc_audio_mtx, 1, NULL);
-        if (idx == 10) {
-            old = sc_bgm_v;
-            sc_bgm_v = NULL;
+        if (sc_bgm_v) {
+            result = 1;
+            if (idx == 8) sc_bgm_playing = 1;
+            else if (idx == 9) result = sc_bgm_playing;
+            else {
+                sc_bgm_playing = 0;
+                if (idx == 10) old = sc_bgm_replace(NULL);
+            }
         }
-        sc_bgm_playing = (idx == 9 && sc_bgm_v != NULL);
         if (sc_audio_mtx_ok) sceKernelUnlockLwMutex(&sc_audio_mtx, 1);
         if (old) stb_vorbis_close(old);
-        return 1;
+        return result;
     }
-    if ((idx == 10 || idx == 11 || idx == 16) && r0 >= 0x2000u && r0 < (0x2000u + SC_MAX_SFX)) { sc_sfx_stop_handle(r0); return 1; }
+    if (idx == 3 || idx == 5 || idx == 6 || idx == 8 || idx == 9 || idx == 11 ||
+        idx == 15 || idx == 16)
+        return sc_sfx_command(idx, r0, r1, r2);
     return 0;
+}
+
+/* MarmaladeBass SampleLoadMemory: r0 points to the OGG. The 64-bit
+ * offset occupies r2:r3. The byte length is the first stack argument,
+ * forwarded by the game's wrapper at image offset 0x86d4. */
+static int SOFTFP sc_bass_14(uint32_t addr, uint64_t offset, uint32_t length,
+                             uint32_t max_channels, uint32_t flags)
+{
+    (void)max_channels;
+    (void)flags;
+    if (addr < 0x81000000u || addr >= 0x99000000u || offset != 0 ||
+        length < 64 || length > 0x99000000u - addr) return 0;
+#if !SF_RELEASE
+    uint64_t t0 = sf_plat_time_us();
+#endif
+    int h = sc_sfx_add_ogg_mem((const uint8_t *)(uintptr_t)addr, (int)length);
+#if !SF_RELEASE
+    sf_prof_add(SF_PROF_SAMPLE, sf_plat_time_us() - t0, 0);
+#endif
+    if (!h) LOGW("BASS: could not decode sample (%u bytes)", (unsigned)length);
+    return h;
 }
 
 static int SOFTFP sc_bass_hit(int idx, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3)
@@ -856,7 +1074,7 @@ static int SOFTFP sc_bass_hit(int idx, uint32_t r0, uint32_t r1, uint32_t r2, ui
 #define BASS_FN(n) static int SOFTFP sc_bass_##n(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return sc_bass_hit(n, a, b, c, d); }
 BASS_FN(0)  BASS_FN(1)  BASS_FN(2)  BASS_FN(3)  BASS_FN(4)
 BASS_FN(5)  BASS_FN(6)  BASS_FN(7)  BASS_FN(8)  BASS_FN(9)
-BASS_FN(10) BASS_FN(11) BASS_FN(12) BASS_FN(13) BASS_FN(14)
+BASS_FN(10) BASS_FN(11) BASS_FN(12) BASS_FN(13)
 BASS_FN(15) BASS_FN(16) BASS_FN(17) BASS_FN(18) BASS_FN(19)
 BASS_FN(20) BASS_FN(21) BASS_FN(22) BASS_FN(23) BASS_FN(24)
 static void *const sc_bass_table[25] = {

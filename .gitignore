@@ -18,3 +18,6 @@ data/
 archive/
 music/
 .DS_Store
+release/
+scripts/env.local.sh
+*.s3e.raw

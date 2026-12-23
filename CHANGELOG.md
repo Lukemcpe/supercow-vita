@@ -4,9 +4,31 @@
 
 <a id="ru"></a>
 
-## Изменения после 1.0.2
+## 1.0.4
 
-Эти изменения пока доступны в исходниках. Заменять `uploads.dz` или пересоздавать сохранения не нужно.
+### Управление и достижения
+
+- На карте нажмите ✕, чтобы запустить выбранный уровень. Наводить курсор на «Старт» больше не нужно. Если игра попросит подтверждение, выберите ответ крестовиной и нажмите ✕. Для выбора другой точки на карте используйте стик и L.
+- В главном меню и на паузе крестовина переключает пункты, ✕ подтверждает выбор, а ○ возвращает назад. START открывает и закрывает паузу. Чтобы посмотреть вниз в уровне, нажмите □ или ↓.
+- Кнопка «Достижения» появилась в правом нижнем углу главного меню. Нажмите □ или коснитесь кнопки, чтобы открыть все 13 наград. Стрелка показывает выбор. ← и → перебирают награды, ↑ и ↓ переключают ряды, а ✕ показывает условия получения.
+- Исправлена обработка быстрых и одновременных касаний. Игра больше не получает дублирующие события мыши при касании. Удержание ✕ при переходе между экранами не вызывает повторного выбора.
+
+### Плавность и загрузка
+
+- Обе сборки перешли на FluxGL 1.1.0 с профилем CACHED. Сокращено число повторных привязок текстур и лишних проверок при отрисовке спрайтов.
+- В режимах 30 и 60 FPS игра учитывает время, уже прошедшее при выводе кадра. Интерполяция движения сохраняет остаток времени между обновлениями. Шаг игровой логики остался прежним, 33 мс.
+- Часть вычислений перенесена на аппаратный блок VFP. Для снижения нагрузки в сценах с огнём плотность частиц по умолчанию уменьшена до 50%. Вернуть исходную плотность можно через `fire_particles = 100`.
+- Загрузчик кэширует до 8 МиБ часто используемых данных из `uploads.dz`, чтобы реже обращаться к карте памяти при переходе между уровнями.
+
+### Звук и стабильность
+
+- Озвучка воспроизводится с учётом исходной частоты каждого OGG. Исправлены ошибки повторного запуска, остановки и освобождения звуков, из-за которых реплики ускорялись, накладывались или пропадали.
+- Лимит загруженных звуков увеличен со 128 до 512, число одновременно воспроизводимых эффектов и реплик выросло с 8 до 16. Смена музыки больше не ждёт окончания чтения предыдущего трека под общей блокировкой микшера.
+- Исправлены чтение невыровненных данных при загрузке и обращение к освобождённой памяти при выводе имён функций. Отладочная сборка пишет в `debug.log` напрямую. Передача по UDP отключена по умолчанию.
+
+Сохранения, игровые данные и существующий `config.txt` можно оставить. Новые параметры работают и без добавления в файл. [Настройки](README.md#configuration) и [управление](README.md#controls).
+
+## 1.0.3
 
 ### Управление
 
@@ -33,9 +55,31 @@
 
 <a id="en"></a>
 
-## Unreleased changes since 1.0.2
+## 1.0.4
 
-These changes are in the source tree. Keep your existing game data and saves.
+### Controls and trophies
+
+- Press Cross on the map to start the selected level without aiming at Start. If the game asks for confirmation, pick an answer with the D-pad and press Cross. Use a stick and L to select another location.
+- Use the D-pad in the main and pause menus, Cross to select and Circle to go back. Start pauses and resumes play. Square or D-pad Down looks down in a level.
+- Press Square or tap the new Trophies button in the bottom right of the main menu to browse all 13 trophies. An arrow marks the selection. Left and Right cycle through trophies, Up and Down switch rows, and Cross shows the requirements.
+- Fixed handling of rapid taps and simultaneous touches. Touch input no longer generates duplicate mouse events. Holding Cross across screen transitions no longer repeats a selection.
+
+### Frame pacing and loading
+
+- Both builds use FluxGL 1.1.0 with the CACHED profile. The renderer skips redundant texture binds and unnecessary vertex attribute checks when drawing sprites.
+- At both 30 and 60 FPS, the frame limiter accounts for refreshes already spent presenting a frame. Movement interpolation now carries the remaining time across updates while preserving the 33 ms simulation step.
+- Selected floating-point operations now use the Vita's VFP hardware. Fire particle density defaults to 50% to reduce work in fire-heavy scenes. Set `fire_particles = 100` for the original density.
+- The loader caches up to 8 MiB of frequently used data from `uploads.dz` to reduce storage reads between levels.
+
+### Audio and stability
+
+- Voice playback now follows each OGG file's sample rate. Fixed playback, stop and sample lifetime issues that could cause fast, overlapping or missing dialogue.
+- Raised the sample limit from 128 to 512 and concurrent effect and voice channels from 8 to 16. Switching music no longer waits for the previous track to finish a storage read while holding the mixer lock.
+- Fixed unaligned reads during loading and a reference to freed memory when logging function names. Debug builds write directly to `debug.log` with UDP logging off by default.
+
+Keep your saves, game data and existing `config.txt`. New settings use their defaults when absent. See [configuration](README.md#configuration) and [controls](README.md#controls).
+
+## 1.0.3
 
 ### Controls
 

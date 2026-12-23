@@ -1,9 +1,9 @@
-/* EGL and OpenGL ES for the game, on top of vitaGL.
+/* EGL and OpenGL ES for the game, on top of FluxGL.
  *
  * The game drives EGL itself (IwGL): eglGetDisplay -> eglInitialize ->
  * eglGetConfigs/eglGetConfigAttrib to pick a config -> eglCreateWindowSurface
  * on s3eGLGetNativeWindow() -> eglCreateContext -> eglMakeCurrent, then
- * eglSwapBuffers once per frame. vitaGL has a single implicit context and
+ * eglSwapBuffers once per frame. FluxGL has a single implicit context and
  * framebuffer, so EGL here is bookkeeping around vglInit/vglSwapBuffers.
  */
 #include "s3e/s3e_internal.h"
@@ -15,7 +15,7 @@
 #include <string.h>
 
 /* --- softfp wrappers for every imported GL function with float args ----
- * Each resolves the native entry point once through the platform (vitaGL
+ * Each resolves the native entry point once through the platform (FluxGL
  * on the Vita, Mesa on the harness) and forwards with the native ABI. A
  * name the platform lacks becomes a no-op (logged once). */
 
@@ -87,6 +87,13 @@ TIMED(glLinkProgram, SF_PROF_LINK, (GLuint p), (p), (GLuint))
 #define SC_GL_UNITS 32
 static GLuint sc_bound_tex[SC_GL_UNITS];
 static unsigned sc_unit;
+static uint32_t sc_valid_bindings;
+#if !SF_RELEASE
+static unsigned sc_draws;
+#define SC_COUNT_DRAW() (++sc_draws)
+#else
+#define SC_COUNT_DRAW() ((void)0)
+#endif
 static struct { uint16_t w, h; uint8_t button; } sc_tex[MAX_TEX_NAMES];
 
 static void t_glActiveTexture(GLenum unit)
@@ -166,7 +173,7 @@ static void t_glCompressedTexImage2D(GLenum t, GLint l, GLenum fi, GLsizei w,
 
 /* --- scissor box ----------------------------------------------------------
  * The game saves and restores the scissor rectangle with
- * glGetFloatv(GL_SCISSOR_BOX), which vitaGL rejects (GL_INVALID_ENUM) and
+ * glGetFloatv(GL_SCISSOR_BOX), which FluxGL rejects (GL_INVALID_ENUM) and
  * leaves the output untouched: the zone 2+ arenas were then clipped to
  * garbage and drew as scattered tiles over stale frames. The box is kept
  * here from glScissor and answered for both getters. */
@@ -227,16 +234,16 @@ static void t_glGetIntegerv(GLenum pname, GLint *out)
 /* --- buffer objects -------------------------------------------------------
  * The zone 2+ arenas stream their sprites through one vertex buffer:
  * glBufferSubData, draw, glBufferSubData over the same bytes, draw...
- * vitaGL does not take that: it resolves a buffer-backed vertex pointer
+ * FluxGL does not take that: it resolves a buffer-backed vertex pointer
  * to memory when glVertexAttribPointer is called and runs the frame's
  * draws later, so every quad drew from the last vertices written (or,
  * re-uploaded, from memory the pointer no longer followed): the arena's
  * own images as a patchwork over stale frames.
  *
- * So vitaGL never sees a buffer object. Buffers live here in RAM (bind,
+ * So FluxGL never sees a buffer object. Buffers live here in RAM (bind,
  * data and sub-data only update them), and each draw passes the bound
- * buffers to vitaGL as client arrays: attribute pointers and indices
- * resolved into the RAM copies at draw time. vitaGL copies client arrays
+ * buffers to FluxGL as client arrays: attribute pointers and indices
+ * resolved into the RAM copies at draw time. FluxGL copies client arrays
  * per draw, which is the behaviour the game expects. */
 #define GL_ARRAY_BUFFER                 0x8892
 #define GL_ELEMENT_ARRAY_BUFFER         0x8893
@@ -245,6 +252,7 @@ static void t_glGetIntegerv(GLenum pname, GLint *out)
 typedef struct { GLuint id; uint32_t size; uint8_t *data; } sf_buffer;
 typedef struct { GLuint buffer; GLint size; GLenum type; GLint norm; GLint stride; uintptr_t offset; } sf_attrib;
 static sf_attrib s_attribs[MAX_ATTRIBS];
+static unsigned s_buffer_attribs;
 
 /* Buffers by name: an open-addressing table that doubles at half full
  * (the game keeps hundreds). Deleted slots become tombstones (id ~0). */
@@ -381,6 +389,8 @@ static void t_glVertexAttribPointer(GLuint idx, GLint size, GLenum type, GLint n
         s_attrib_pointer = (void (*)(GLuint, GLint, GLenum, GLint, GLint, const void *))
                            gl_proc("glVertexAttribPointer");
     if (idx < MAX_ATTRIBS) {
+        if (s_bound_array) s_buffer_attribs |= 1u << idx;
+        else s_buffer_attribs &= ~(1u << idx);
         s_attribs[idx].buffer = s_bound_array;
         s_attribs[idx].size = size;
         s_attribs[idx].type = type;
@@ -399,10 +409,10 @@ static void t_glVertexAttribPointer(GLuint idx, GLint size, GLenum type, GLint n
 /* Point every buffer-sourced attribute at its buffer's RAM copy now. */
 static void resolve_attribs(void)
 {
-    int i;
-    if (!s_attrib_pointer)
-        return;
-    for (i = 0; i < MAX_ATTRIBS; i++) {
+    /* The fixed-function sprite path has no generic buffer attributes. */
+    if (!s_attrib_pointer) return;
+    for (unsigned mask = s_buffer_attribs; mask; mask &= mask - 1) {
+        unsigned i = (unsigned)__builtin_ctz(mask);
         sf_attrib *a = &s_attribs[i];
         sf_buffer *b;
         if (!a->buffer || !(b = buffer_find(a->buffer, 0)) || !b->data)
@@ -417,10 +427,8 @@ static void t_glDrawArrays(GLenum mode, GLint first, GLint count)
     if (!fn)
         fn = (void (*)(GLenum, GLint, GLint))gl_proc("glDrawArrays");
     if (hide_draw()) return;
-    resolve_attribs();
-    sf_prof_add(SF_PROF_DRAW, 0, 0);
-    if (fn)
-        fn(mode, first, count);
+    if (s_buffer_attribs) resolve_attribs();
+    if (fn) { SC_COUNT_DRAW(); fn(mode, first, count); }
 }
 
 static void t_glDrawElements(GLenum mode, GLint count, GLenum type, const void *indices)
@@ -429,23 +437,21 @@ static void t_glDrawElements(GLenum mode, GLint count, GLenum type, const void *
     if (!fn)
         fn = (void (*)(GLenum, GLint, GLenum, const void *))gl_proc("glDrawElements");
     if (hide_draw()) return;
-    resolve_attribs();
-    sf_prof_add(SF_PROF_DRAW, 0, 0);
+    if (s_buffer_attribs) resolve_attribs();
     if (s_bound_element) {
         sf_buffer *b = buffer_find(s_bound_element, 0);
         if (!b || !b->data)
             return;
         indices = b->data + (uintptr_t)indices;
     }
-    if (fn)
-        fn(mode, count, type, indices);
+    if (fn) { SC_COUNT_DRAW(); fn(mode, count, type, indices); }
 }
 
 /* --- GL error tracing ----------------------------------------------------
  * Every integer-only GL import the game calls straight into the platform
  * goes through a thunk (gl_trace.S) that checks glGetError after the call
  * and logs the function and its first four arguments, the first 3 times
- * each function fails. vitaGL quietly ignores what it does not support;
+ * each function fails. FluxGL quietly ignores what it does not support;
  * this names it. */
 #define TRACE_MAX 256
 void *sf_gltrace_real[TRACE_MAX];
@@ -457,8 +463,8 @@ static int s_ntrace;
 
 void *sf_gl_trace(const char *name, void *fn)
 {
-#if SF_RELEASE
-    /* No logging in public builds. Avoid a thunk and glGetError per call. */
+#if SF_RELEASE || !SF_VERBOSE_LOG
+    /* Per-call thunks and glGetError disturb the very frames we measure. */
     return fn;
 #endif
     if (!strcmp(name, "glGetError") || s_ntrace >= TRACE_MAX)
@@ -472,6 +478,7 @@ void sf_gltrace_check(int i)
 {
     static GLenum (*get_error)(void);
     GLenum e;
+    if ((unsigned)i >= TRACE_MAX || !s_trace_name[i]) return;
     if (!s_trace_seen[i]) {
         s_trace_seen[i] = 1;
         LOGI("GL first %s(%#x, %#x, %#x, %#x)", s_trace_name[i], (unsigned)sf_gltrace_args[0],
@@ -489,14 +496,23 @@ void sf_gltrace_check(int i)
 
 /* A failed upload leaves the texture with whatever its id held before, so
  * every upload error is logged (the first 50), with the free memory. */
+#if !SF_RELEASE
+static GLenum (*sc_gl_error)(void);
+#endif
+static void begin_upload(void)
+{
+#if !SF_RELEASE
+    if (!sc_gl_error) sc_gl_error = (GLenum (*)(void))gl_proc("glGetError");
+    if (sc_gl_error) (void)sc_gl_error();
+#endif
+}
+
 static void check_upload(const char *what, GLsizei w, GLsizei h, GLenum f, GLenum ty)
 {
-    static GLenum (*get_error)(void);
+#if !SF_RELEASE
     static int logged;
     GLenum e;
-    if (!get_error)
-        get_error = (GLenum (*)(void))gl_proc("glGetError");
-    if (!get_error || (e = get_error()) == 0 || logged >= 50)
+    if (!sc_gl_error || (e = sc_gl_error()) == 0 || logged >= 50)
         return;
     {
         uint32_t vram, ram;
@@ -505,6 +521,7 @@ static void check_upload(const char *what, GLsizei w, GLsizei h, GLenum f, GLenu
         LOGW("%s %dx%d fmt %#x type %#x failed: GL error %#x (free: vram %u KB, ram %u KB)",
              what, (int)w, (int)h, (unsigned)f, (unsigned)ty, (unsigned)e, (unsigned)vram, (unsigned)ram);
     }
+#endif
 }
 
 /* glTexImage2D also lets hud.c swap in the fight-control atlases with the
@@ -527,13 +544,14 @@ static void t_glTexImage2D(GLenum t, GLint l, GLint fi, GLsizei w, GLsizei h, GL
     t0 = sf_plat_time_us();
     sc_track_image(t, l, 0, 0, w, h, f, ty, d, 0);
     alt = sf_hud_tex_image(l, w, h, f, ty, d);
+    begin_upload();
     fn(t, l, fi, w, h, b, f, ty, alt ? alt : d);
     sf_prof_add(SF_PROF_TEXTURE, sf_plat_time_us() - t0, 0);
     check_upload("glTexImage2D", w, h, f, ty);
 }
 
 /* Diagnostics: GLES lets a program bind texture names it never got from
- * glGenTextures; vitaGL would then hand the same name out again. Every
+ * glGenTextures; FluxGL would then hand the same name out again. Every
  * name generated is marked, and the first bind of an unmarked one is
  * logged, as is a name generated twice without a delete in between. */
 static uint8_t s_tex_state[MAX_TEX_NAMES];   /* 1 generated, 2 reported */
@@ -579,7 +597,15 @@ static void t_glBindTexture(GLenum target, GLuint tex)
         fn = (void (*)(GLenum, GLuint))gl_proc("glBindTexture");
         looked = 1;
     }
-    if (fn && target == SC_GL_TEXTURE_2D) sc_bound_tex[sc_unit] = tex;
+    if (fn && target == SC_GL_TEXTURE_2D) {
+        uint32_t bit = 1u << sc_unit;
+        if ((sc_valid_bindings & bit) && tex && tex < MAX_TEX_NAMES &&
+            s_tex_state[tex] == 1 && sc_bound_tex[sc_unit] == tex) return;
+        sc_bound_tex[sc_unit] = tex;
+        sc_valid_bindings |= bit;
+    } else {
+        sc_valid_bindings = 0;
+    }
     sf_hud_tex_bound(tex);
     if (tex && tex < MAX_TEX_NAMES && !s_tex_state[tex]) {
         s_tex_state[tex] = 2;
@@ -597,6 +623,7 @@ static void t_glDeleteTextures(GLsizei n, const GLuint *ids)
         fn = (void (*)(GLsizei, const GLuint *))gl_proc("glDeleteTextures");
         looked = 1;
     }
+    sc_valid_bindings = 0;
     sf_hud_tex_deleted(n, ids);
     {
         GLsizei i;
@@ -654,7 +681,7 @@ typedef void *EGLDisplay, *EGLConfig, *EGLSurface, *EGLContext;
 #define SURF ((EGLSurface)0x5F0D5F)
 
 typedef struct { EGLint id, r, g, b, a, depth, stencil; } sf_cfg;
-/* vitaGL renders to RGBA8888 with a D32F/S8 buffer; report the closest
+/* FluxGL renders to RGBA8888 with a D32F/S8 buffer; report the closest
  * EGL shapes. The first entry is what a "best match" picker should take. */
 static const sf_cfg s_cfgs[] = {
     { 1, 8, 8, 8, 8, 24, 8 },
@@ -790,8 +817,8 @@ static unsigned sf_eglQueryContext(EGLDisplay d, EGLContext c, EGLint attr, EGLi
 static const char *sf_eglQueryString(EGLDisplay d, EGLint name)
 {
     switch (name) {
-    case EGL_VENDOR:      return "vitaGL";
-    case EGL_VERSION:     return "1.4 vitaGL";
+    case EGL_VENDOR:      return "FluxGL";
+    case EGL_VERSION:     return "1.4 FluxGL";
     case EGL_CLIENT_APIS: return "OpenGL_ES";
     default:              return "";
     }
@@ -800,12 +827,19 @@ static const char *sf_eglQueryString(EGLDisplay d, EGLint name)
 static unsigned sf_eglSwapBuffers(EGLDisplay d, EGLSurface s)
 {
     static unsigned frames;
+#if !SF_RELEASE
     uint64_t t0 = sf_plat_time_us();
+#endif
     sc_cursor_hud_frame(sc_buttons_drawn);
     sc_buttons_drawn = 0;
     sf_plat_swap();
+    sc_valid_bindings = 0; /* dialog and platform draws may change state */
+#if !SF_RELEASE
     sf_prof_add(SF_PROF_SWAP, sf_plat_time_us() - t0, 0);
+    sf_prof_draws(sc_draws);
+    sc_draws = 0;
     sf_prof_frame();
+#endif
     sf_hud_frame();
     sf_ui_frame();
     if (frames++ == 0)
@@ -816,7 +850,7 @@ static unsigned sf_eglSwapBuffers(EGLDisplay d, EGLSurface s)
 static void *sf_eglGetProcAddress(const char *name)
 {
     void *fn = sf_import_resolve(name);
-    LOGI("eglGetProcAddress(%s) = %p", name, fn);
+    LOGV("eglGetProcAddress(%s) = %p", name, fn);
     return fn;
 }
 

@@ -122,7 +122,94 @@ typedef struct sf_file {
     char *archive;            /* kind 4: a small .dz (its name), which may be held whole */
     uint8_t *whole;           /* kind 4: the whole file, once held */
     uint64_t disk_bytes;      /* kind 4: read from the disk so far */
+    unsigned page_count, page_clock; /* only the current uploads.dz reader */
 } sf_file;
+
+/* Keep archive pages local to one live, read-only handle. Unlike the
+ * legacy /assets/ optimization, this does not read the whole 96 MiB pack.
+ * Derbh serializes access to that handle with s_ufs_lock. A second handle
+ * falls back to its own normal buffer and cannot see another file's data. */
+#define SC_PAGE_SIZE (64u * 1024)
+#define SC_PAGE_WAYS 4u
+#define SC_PAGE_MAX (8u * 1024 * 1024 / SC_PAGE_SIZE)
+typedef struct {
+    uint8_t *bytes;
+    uint32_t offset, len, stamp;
+} sc_page;
+static sc_page s_pages[SC_PAGE_MAX];
+static uint8_t s_pages_claimed;
+
+static void sc_pack_begin(sf_file *f, const char *path)
+{
+    size_t root = strlen(sf_data_dir);
+    if (f->size <= 0 || f->size > INT32_MAX ||
+        strncmp(path, sf_data_dir, root) || strcasecmp(path + root, "/uploads.dz"))
+        return;
+    int mb = sc_get_archive_cache_mb();
+    if ((mb == 4 || mb == 8) && !__atomic_test_and_set(&s_pages_claimed, __ATOMIC_ACQUIRE)) {
+        f->page_count = (unsigned)mb * 1024 * 1024 / SC_PAGE_SIZE;
+        LOGI("SC_PACK: caching uploads.dz on demand, limit %d MiB", mb);
+    }
+}
+
+static void sc_pack_end(sf_file *f)
+{
+    if (!f->page_count) return;
+    for (unsigned i = 0; i < f->page_count; ++i) free(s_pages[i].bytes);
+    memset(s_pages, 0, sizeof(s_pages));
+    f->page_count = 0;
+    __atomic_clear(&s_pages_claimed, __ATOMIC_RELEASE);
+}
+
+/* Four candidate pages per block. On a miss, keep the most recently
+ * used pages and read just one aligned block, including a short last one.
+ * Return zero on failure so buffered_read can retry the original request. */
+static uint32_t sc_pack_read(sf_file *f, uint8_t *dst, uint32_t len)
+{
+    uint32_t off = (uint32_t)f->pos & ~(SC_PAGE_SIZE - 1u);
+    uint32_t at = (uint32_t)f->pos - off;
+    unsigned set = off / SC_PAGE_SIZE % (f->page_count / SC_PAGE_WAYS);
+    sc_page *ways = &s_pages[set * SC_PAGE_WAYS], *p = ways;
+    for (unsigned i = 0; i < SC_PAGE_WAYS; ++i) {
+        if (ways[i].len && ways[i].offset == off) {
+            p = &ways[i];
+            break;
+        }
+        if (!ways[i].len || ways[i].stamp < p->stamp) p = &ways[i];
+    }
+    if (p->len && p->offset == off) {
+        sf_prof_add(SF_PROF_PACK_HIT, 0, 0);
+    } else {
+        if (!p->bytes) p->bytes = malloc(SC_PAGE_SIZE);
+        if (!p->bytes) {
+            sc_pack_end(f);
+            return 0;
+        }
+        uint32_t want = (uint32_t)f->size - off;
+        if (want > SC_PAGE_SIZE) want = SC_PAGE_SIZE;
+        uint64_t start = sf_plat_time_us();
+        if (f->fpos != off && fseek(f->fp, (long)off, SEEK_SET) != 0) {
+            f->fpos = -1;
+            return 0;
+        }
+        p->len = 0;
+        size_t got = fread(p->bytes, 1, want, f->fp);
+        sf_prof_add(SF_PROF_FREAD, sf_plat_time_us() - start, (uint32_t)got);
+        sf_prof_add(SF_PROF_PACK_MISS, 0, 0);
+        f->disk_bytes += got;
+        if (got != want) {
+            f->fpos = -1;
+            return 0;
+        }
+        f->fpos = (int64_t)off + want;
+        p->offset = off;
+        p->len = want;
+    }
+    p->stamp = ++f->page_clock;
+    if (len > p->len - at) len = p->len - at;
+    memcpy(dst, p->bytes + at, len);
+    return len;
+}
 
 static void make_parents(const char *path);
 
@@ -570,6 +657,48 @@ static sf_file *sf_s3eFileOpen_(const char *name, const char *mode)
     return open_raw(name, mode);
 }
 
+/* Make existence and size probes agree with the path spellings used
+ * for real opens. The caller holds the recursive user filesystem lock. */
+static void *sc_pack_open(const sf_userfs *fs, const char *name)
+{
+    void *h = fs->open(name, "rb");
+    if (!h && name && name[0]) {
+        const char *noslash = (name[0] == '/' || name[0] == '\\') ? name + 1 : NULL;
+        const char *base = strrchr(name, '/');
+        const char *base2 = strrchr(name, '\\');
+        if (base2 && (!base || base2 > base)) base = base2;
+        base = base ? base + 1 : NULL;
+
+        if (noslash)
+            h = fs->open(noslash, "rb");
+        if (!h && strchr(name, '/')) {
+            char bs[256];
+            size_t k;
+            for (k = 0; k < sizeof(bs) - 1 && name[k]; k++)
+                bs[k] = (name[k] == '/') ? '\\' : name[k];
+            bs[k] = '\0';
+            h = fs->open(bs, "rb");
+            if (!h && bs[0] == '\\')
+                h = fs->open(bs + 1, "rb");
+        }
+        if (!h && base && base[0]) {
+            char sb[256];
+            snprintf(sb, sizeof(sb), "/%s", base);
+            h = fs->open(sb, "rb");
+            if (!h)
+                h = fs->open(base, "rb");
+        }
+    }
+    return h;
+}
+
+static int sc_pack_asset(const char *name)
+{
+    const char *ext = strrchr(name, '.');
+    return ext && (!strcasecmp(ext, ".tga") || !strcasecmp(ext, ".jpg") ||
+                   !strcasecmp(ext, ".pvr") || !strcasecmp(ext, ".ogg"));
+}
+
 static sf_file *open_raw(const char *name, const char *mode)
 {
     char path[512];
@@ -604,36 +733,7 @@ static sf_file *open_raw(const char *name, const char *mode)
         for (i = s_nuserfs - 1; i >= 0; i--) {
             void *h;
             ufs_lock();
-            h = s_userfs[i].open(name, "rb");
-            if (!h && name && name[0]) {
-                const char *noslash = (name[0] == '/' || name[0] == '\\') ? name + 1 : NULL;
-                const char *base = strrchr(name, '/');
-                const char *base2 = strrchr(name, '\\');
-                if (base2 && (!base || base2 > base)) base = base2;
-                base = base ? base + 1 : NULL;
-
-                if (noslash)
-                    h = s_userfs[i].open(noslash, "rb");
-                if (!h && strchr(name, '/')) {
-                    char bs[256];
-                    size_t k;
-                    for (k = 0; k < sizeof(bs) - 1 && name[k]; k++)
-                        bs[k] = (name[k] == '/') ? '\\' : name[k];
-                    bs[k] = '\0';
-                    h = s_userfs[i].open(bs, "rb");
-                    if (!h && bs[0] == '\\')
-                        h = s_userfs[i].open(bs + 1, "rb");
-                }
-                if (!h && base && base[0]) {
-                    char sb[256];
-                    snprintf(sb, sizeof(sb), "/%s", base);
-                    h = s_userfs[i].open(sb, "rb");
-                    if (!h)
-                        h = s_userfs[i].open(base, "rb");
-                }
-                if (h)
-                    LOGV("s3eFileOpen(%s) -> userfs %d (fallback hit!)", name, i);
-            }
+            h = sc_pack_open(&s_userfs[i], name);
             ufs_unlock();
             if (h) {
                 sf_prof_add(SF_PROF_OPEN_PACKS, sf_plat_time_us() - t0, 0);
@@ -700,7 +800,8 @@ static sf_file *open_raw(const char *name, const char *mode)
             fseek(fp, 0, SEEK_END);
             f->size = ftell(fp);
             fseek(fp, 0, SEEK_SET);
-            if (f->size > 0 && f->size <= ARCHIVE_WHOLE_MAX && is_archive(path))
+            sc_pack_begin(f, path);
+            if (!f->page_count && f->size > 0 && f->size <= ARCHIVE_WHOLE_MAX && is_archive(path))
                 f->archive = strdup(name);
         }
     }
@@ -737,6 +838,7 @@ static int32_t sf_s3eFileClose(sf_file *f)
         sf_prof_add(SF_PROF_WRITE, sf_plat_time_us() - t0, 0);
     } else if (f->kind == 1 || f->kind == 4) {
         fclose(f->fp);
+        sc_pack_end(f);
         free(f->rb);
         free(f->whole);
         free(f->archive);
@@ -794,6 +896,14 @@ static uint32_t buffered_read(sf_file *f, uint8_t *dst, uint32_t len)
     if (f->archive && !f->whole && f->disk_bytes >= ARCHIVE_WHOLE_AFTER)
         hold_whole(f);
     while (done < len && f->pos < f->size) {
+        if (f->page_count) {
+            uint32_t got = sc_pack_read(f, dst + done, len - done);
+            if (got) {
+                done += got;
+                f->pos += got;
+                continue;
+            }
+        }
         if (f->whole) {
             uint32_t n = len - done;
             if ((int64_t)n > f->size - f->pos)
@@ -1063,10 +1173,25 @@ static int32_t sf_s3eFileCheckExists(const char *name)
         return 0;
     if (sf_ui_asset(name, &size))
         return 1;
+    /* Packed textures and audio are looked up before ram/ and rom/.
+     * A metadata check must not decode the star or the HUD buttons. */
+    int asset = s_nuserfs && sc_pack_asset(name);
+    if (asset) {
+        for (int i = s_nuserfs - 1; i >= 0; --i) {
+            ufs_lock();
+            void *h = sc_pack_open(&s_userfs[i], name);
+            if (h) {
+                s_userfs[i].close(h);
+                ufs_unlock();
+                return 1;
+            }
+            ufs_unlock();
+        }
+    }
     resolve(name, path, sizeof(path), 0);
     if (stat(path, &st) == 0)
         return 1;
-    f = s_nuserfs ? sf_s3eFileOpen(name, "rb") : NULL;
+    f = !asset && s_nuserfs ? sf_s3eFileOpen(name, "rb") : NULL;
     if (f) {
         sf_s3eFileClose(f);
         return 1;
@@ -1105,7 +1230,8 @@ static int64_t sf_s3eFileGetFileInt(const char *name, int32_t prop)
         for (i = s_nuserfs - 1; i >= 0; i--) {
             void *h;
             ufs_lock();
-            h = s_userfs[i].open(name, "rb");
+            h = sc_pack_asset(name) ? sc_pack_open(&s_userfs[i], name)
+                                    : s_userfs[i].open(name, "rb");
             if (h) {
                 int64_t r = 0;
                 if (prop == 1)

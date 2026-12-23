@@ -48,6 +48,7 @@ void sc_cursor_suspend(void)
  * The port uses 960x544 A8B8G8R8, pitch aligned to 64 pixels. */
 void sc_cursor_draw(void *framebuf)
 {
+    sc_menu_draw(framebuf);
     uint32_t state = __atomic_load_n(&cursor_pixel, __ATOMIC_ACQUIRE);
     if (!framebuf || !(state & VISIBLE)) return;
     uint32_t *pixels = framebuf;
@@ -78,7 +79,7 @@ static float axis(int value, int dz)
     return (value < 0 ? -1.0f : 1.0f) * amount * (0.25f + 0.75f * amount);
 }
 
-int sc_cursor_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y)
+int sc_cursor_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y, int context)
 {
     /* First launch and music-disabled menus must work with just a pad. */
     static int menu = 1, visible, last_dx, last_dy;
@@ -90,6 +91,11 @@ int sc_cursor_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y
     last = now;
     float dt = (step > 50000 ? 50000 : step) * 0.000001f;
     unsigned hint = __atomic_exchange_n(&request, MODE_NONE, __ATOMIC_ACQ_REL);
+    /* A pause or a return to play may leave the music unchanged. */
+    static int previous_context = -1;
+    if (context >= 0)
+        hint = context == previous_context ? MODE_NONE : context ? MODE_MENU : MODE_GAME;
+    previous_context = context;
     int mode = hint ? hint == MODE_MENU : menu;
     int manual = (pressed & SF_BTN_TRIANGLE) != 0;
     if (manual) mode = !mode;

@@ -1,4 +1,4 @@
-/* Shadow Fight 2 -- PS Vita loader.
+/* Supercow -- PS Vita loader.
  *
  * Maps the game's Marmalade XE3U image (Supercow.s3e.raw, made by
  * scripts/prepare_game.sh) into memory with kubridge, points its import
@@ -33,7 +33,7 @@
 #define SF_GAME_STACK (4 * 1024 * 1024)
 
 /* newlib heap backs s3eMallocBase. app_android.icf asks for
- * MemSize = DispAreaQ + 90 MB; vitaGL takes its pools from what is left.
+ * MemSize = DispAreaQ + 90 MB; FluxGL takes its pools from what is left.
  * This only fits in the extended memory budget that ATTRIBUTE2=12 in
  * param.sfo unlocks (CMakeLists.txt). On the default budget newlib's heap
  * block fails to allocate and every malloc returns NULL. */
@@ -78,7 +78,6 @@ static int file_exists(const char *path)
 static int game_thread(SceSize args, void *argp)
 {
     LOGI("game thread: entering s3e entry %p", (void *)sf_game.entry);
-    sf_log_flush();
     sf_game.entry();
     sf_file_sync();
     LOGI("s3e entry returned");
@@ -252,7 +251,7 @@ int main(void)
 
     if (!file_exists("ur0:data/libshacccg.suprx") && !file_exists("ur0:data/external/libshacccg.suprx"))
         fatal("ur0:data/libshacccg.suprx is missing.\n\n"
-              "It is the shader compiler vitaGL needs. Extract it with ShaRKBR33D.");
+              "It is the shader compiler FluxGL needs. Extract it with ShaRKBR33D.");
     snprintf(s3e_path, sizeof(s3e_path), "%s/Supercow.s3e.raw", sf_data_dir);
     if (!file_exists(s3e_path)) {
         char uerr[256] = "unknown error";
@@ -299,7 +298,8 @@ int main(void)
                                  SCE_KERNEL_CPU_MASK_USER_0, NULL);
     if (thid < 0)
         fatal("Cannot create the game thread (%#x).", (unsigned)thid);
-    sceKernelStartThread(thid, 0, NULL);
+    int start_rc = sceKernelStartThread(thid, 0, NULL);
+    if (start_rc < 0) fatal("Cannot start game thread (%#x).", (unsigned)start_rc);
     sceKernelWaitThreadEnd(thid, NULL, NULL);
     return 0;
 }

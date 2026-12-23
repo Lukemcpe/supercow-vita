@@ -6,6 +6,7 @@
 #include <psp2/audioout.h>
 #include <psp2/common_dialog.h>
 #include <psp2/ctrl.h>
+#include <psp2/display.h>
 #include <psp2/kernel/cpu.h>
 #include <psp2/kernel/openpsid.h>
 #include <psp2/message_dialog.h>
@@ -13,7 +14,7 @@
 #include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/processmgr.h>
 #include <psp2/touch.h>
-#include <vitaGL.h>
+#include <vitaGL.h>  /* FluxGL compatibility header */
 
 #include <stdio.h>
 #include <string.h>
@@ -132,16 +133,22 @@ void sf_plat_gl_init(int width, int height)
      * threshold leaves the rest of main memory to the game's heap. */
     /* Compiled shaders persist here, so only the first boot (and the first
      * sight of each effect) pays for SceShaccCg. */
-    vglSetShaderCachePath("ux0:data/supercow/shader_cache");
+    LOGI("SC_BOOT: starting FluxGL");
+    vglSetShaderCachePath("ux0:data/supercow/flux_shader_cache");
     vglSetupRuntimeShaderCompiler(SHARK_OPT_UNSAFE, SHARK_ENABLE, SHARK_ENABLE, SHARK_ENABLE);
     vglInitExtended(0x100000, width, height, 0x1000000, SCE_GXM_MULTISAMPLE_NONE);
+    if (vglApplyProfile(VGL_PROFILE_CACHED)) {
+        LOGI("SC_GL: FluxGL 1.1.0 CACHED");
+    } else {
+        LOGW("SC_GL: FluxGL CACHED rejected");
+    }
     /* Supercow uses a 960x544 surface even on TV. Its pitch is 960 pixels. */
     if (width == 960 && height == 544) vglSetDisplayCallback(sc_cursor_draw);
     s_gl_inited = 1;
 }
 
 /* Show msg in a system dialog and wait for the user to dismiss it. The
- * dialog draws over a GXM display, so vitaGL comes up first if the game
+ * dialog draws over a GXM display, so FluxGL comes up first if the game
  * has not started it yet. Only the main thread calls this, before the game
  * thread runs. */
 void sf_vita_show_error(const char *msg)
@@ -168,13 +175,92 @@ void sf_vita_show_error(const char *msg)
     sceMsgDialogTerm();
 }
 
+#if !SF_RELEASE
+static uint64_t sc_swap_entered;
+#endif
 extern int sc_ime_is_active(void);
 void sf_plat_swap(void)
 {
+#if !SF_RELEASE
+    sc_swap_entered = sf_plat_time_us();
+#endif
     int ime_on = sc_ime_is_active();
-    /* vitaGL supplies the real render target to sceCommonDialogUpdate. */
-    if (ime_on) sc_cursor_suspend();
+    /* FluxGL supplies the real render target to sceCommonDialogUpdate. */
+    if (ime_on) { sc_cursor_suspend(); sc_menu_suspend(); }
     vglSwapBuffers(ime_on ? GL_TRUE : GL_FALSE);
+}
+
+#if !SF_RELEASE
+/* Rounded up in 0.25 ms buckets. Reserve the last bin for >= 128 ms. */
+static unsigned sc_percentile(const unsigned *bins, unsigned n, unsigned percent)
+{
+    unsigned target = (n * percent + 99) / 100;
+    for (unsigned i = 0; i < 512; ++i) {
+        if (target <= bins[i]) return i * 250;
+        target -= bins[i];
+    }
+    return 128000;
+}
+#endif
+
+/* Count refreshes already spent rendering or blocked by FluxGL. Wait
+ * only for the missing refreshes. Rebase after stalls and suspend. */
+void sf_plat_pace(int fps)
+{
+    static unsigned previous;
+    static int ready;
+    unsigned interval = fps == 60 ? 1u : 2u;
+    unsigned now = (unsigned)sceDisplayGetVcount();
+    unsigned elapsed = now - previous;
+    if (ready && elapsed < interval) {
+        if (sceDisplayWaitVblankStartMulti(interval - elapsed) < 0)
+            sf_plat_sleep_us((interval - elapsed) * 16683u);
+        now = (unsigned)sceDisplayGetVcount();
+    }
+#if !SF_RELEASE
+    /* End-of-loop timing is distinct from submission time in prof.c. */
+    static uint64_t last, start;
+    static unsigned samples, gaps, over20, over40, peak;
+    static unsigned bins[513], work_bins[513], work_samples;
+    static int last_fps;
+    uint64_t us = sf_plat_time_us();
+    if (ready && last_fps == fps) {
+        uint64_t delta = us - last;
+        ++samples;
+        ++bins[delta >= 128000 ? 512 : (delta + 249) / 250];
+        if (sc_swap_entered > last && sc_swap_entered <= us) {
+            uint64_t work = sc_swap_entered - last;
+            ++work_bins[work >= 128000 ? 512 : (work + 249) / 250];
+            ++work_samples;
+        }
+        gaps += now - previous > interval;
+        over20 += delta > 20000;
+        over40 += delta > 40000;
+        if (delta > peak) peak = delta > UINT32_MAX ? UINT32_MAX : (unsigned)delta;
+    }
+    if (!ready || last_fps != fps || us - start >= 10000000) {
+        if (samples) {
+            LOGI("SC_PACE: fps=%d frames=%u late=%u >20ms=%u >40ms=%u p95=%u p99=%u max=%u pre_swap_p95=%u us",
+                 last_fps, samples, gaps, over20, over40,
+                 sc_percentile(bins, samples, 95), sc_percentile(bins, samples, 99), peak,
+                 work_samples ? sc_percentile(work_bins, work_samples, 95) : 0);
+            VglFluxStats stats;
+            vglGetFluxStats(&stats, GL_TRUE);
+            LOGI("SC_FLUX: skipped_tex=%u skipped_prog=%u sprite_batches=%u",
+                 (unsigned)stats.skipped_textures, (unsigned)stats.skipped_programs,
+                 (unsigned)stats.sprite_batches);
+        }
+        memset(bins, 0, sizeof(bins));
+        memset(work_bins, 0, sizeof(work_bins));
+        work_samples = 0;
+        samples = gaps = over20 = over40 = peak = 0;
+        start = us;
+    }
+    last_fps = fps;
+    last = us;
+#endif
+    previous = now;
+    ready = 1;
 }
 
 void sf_plat_gl_mem_free(uint32_t *vram_kb, uint32_t *ram_kb)

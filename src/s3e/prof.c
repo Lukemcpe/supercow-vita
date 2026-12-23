@@ -21,10 +21,17 @@
 static const char *const s_names[SF_PROF_N] = {
     "shader", "link", "texture", "fopen", "fread", "malloc", "inflate", "yield", "write",
     "wait", "swap", "draw", "open.packs", "open.stat", "open.disk",
+    "ogg", "pack.hit", "pack.miss",
 };
 
 static uint64_t s_us[SF_PROF_N], s_calls[SF_PROF_N], s_bytes;
 static uint64_t s_frame_us[SF_PROF_N];   /* per-frame snapshot base */
+
+/* One atomic per frame instead of two for every draw. */
+void sf_prof_draws(unsigned count)
+{
+    __atomic_fetch_add(&s_calls[SF_PROF_DRAW], count, __ATOMIC_RELAXED);
+}
 
 void sf_prof_add(int cat, uint64_t us, uint32_t bytes)
 {

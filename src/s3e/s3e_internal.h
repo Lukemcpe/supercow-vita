@@ -42,6 +42,13 @@ uint64_t sf_time_ms(void);
 int  sf_quit_requested(void);
 int  sc_get_hide_arrows(void);
 int  sc_get_auto_controls(void);
+int  sc_get_fire_particles(void);
+int  sc_get_vfp_math(void);
+int  sc_get_interpolation(void);
+int  sc_get_language(void);
+int  sc_get_target_fps(void);
+void sc_frame_yield(void);
+int  sc_get_archive_cache_mb(void);
 
 /* Supercow control sprites, loaded through s3eFile and identified at upload. */
 int sc_control_file(const char *name);
@@ -55,7 +62,8 @@ enum { SF_PROF_SHADER, SF_PROF_LINK, SF_PROF_TEXTURE, SF_PROF_FOPEN, SF_PROF_FRE
        SF_PROF_SWAP, SF_PROF_DRAW,
        /* where a read-only open's time goes (inside fopen): asking the
         * archives, checking ram/ for a save copy, opening on the disk */
-       SF_PROF_OPEN_PACKS, SF_PROF_OPEN_STAT, SF_PROF_OPEN_DISK, SF_PROF_N };
+       SF_PROF_OPEN_PACKS, SF_PROF_OPEN_STAT, SF_PROF_OPEN_DISK,
+       SF_PROF_SAMPLE, SF_PROF_PACK_HIT, SF_PROF_PACK_MISS, SF_PROF_N };
 #if SF_RELEASE
 /* Avoid per-draw and per-allocation atomic counters with logging disabled. */
 static inline void sf_prof_add(int cat, uint64_t us, uint32_t bytes)
@@ -64,6 +72,7 @@ static inline void sf_prof_frame(void) {}
 static inline void sf_prof_trace(const char *what, int frames) { (void)what; (void)frames; }
 static inline void sf_prof_install(void) {}
 #else
+void sf_prof_draws(unsigned count);
 void sf_prof_add(int cat, uint64_t us, uint32_t bytes);
 void sf_prof_frame(void);   /* once per presented frame */
 void sf_prof_trace(const char *what, int frames);   /* log the next frames one by one */

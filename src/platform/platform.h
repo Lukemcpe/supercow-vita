@@ -2,7 +2,7 @@
 #define SF_PLATFORM_H
 
 /* The few things the loader and the s3e shims need from the machine they
- * run on, implemented by src/platform/vita.c (kubridge, vitaGL, sceCtrl/Touch).
+ * run on, implemented by src/platform/vita.c (kubridge, FluxGL, sceCtrl/Touch).
  * Everything in src/s3e/ and src/loader/ is otherwise plain C + stdio.
  */
 
@@ -33,6 +33,7 @@ const char *sf_plat_device_id(void);
  * frame, and look up GL entry points by name (hardfp/native ABI). */
 void  sf_plat_gl_init(int width, int height);
 void  sf_plat_swap(void);
+void  sf_plat_pace(int fps);
 void *sf_plat_gl_proc(const char *name);
 /* Free GPU-usable memory in KB (VRAM, RAM), for diagnostics; 0 if unknown. */
 void sf_plat_gl_mem_free(uint32_t *vram_kb, uint32_t *ram_kb);
@@ -66,6 +67,10 @@ void sc_cursor_track(const char *path);
 void sc_cursor_hud_frame(int buttons_drawn);
 void sc_cursor_suspend(void);
 enum { SC_MENU_INPUT = 1, SC_CURSOR_PRESS = 2, SC_BLOCK_CROSS = 4 };
-int sc_cursor_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y);
+int sc_cursor_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y, int context);
+int sc_menu_input(sf_input *in, uint32_t pressed, int deadzone, int *x, int *y);
+void sc_menu_suspend(void);
+void sc_menu_draw(void *framebuf);
+int sc_input_escape(void);
 
 #endif

@@ -11,6 +11,15 @@
 
 sf_s3e_module sf_game;
 
+/* XE3U fixups follow variable-length config text. In the Paid image
+ * their first word is at an odd address, including relocation offsets. */
+static uint32_t read_word(const uint8_t *p)
+{
+    uint32_t value;
+    memcpy(&value, p, sizeof(value));
+    return value;
+}
+
 static void *read_file(const char *path, uint32_t *size_out)
 {
     FILE *f = fopen(path, "rb");
@@ -85,32 +94,34 @@ int sf_s3e_load(sf_s3e_module *mod, const char *path, uintptr_t load_addr,
     /* --- fixups ------------------------------------------------------- */
     delta = (int32_t)(load_addr - h->base);
     for (p = h->fixup_off, end = h->fixup_off + h->fixup_size; p < end; ) {
-        uint32_t kind = *(const uint32_t *)(file + p);
-        uint32_t len  = *(const uint32_t *)(file + p + 4);
+        uint32_t kind = read_word(file + p);
+        uint32_t len  = read_word(file + p + 4);
         const uint8_t *body = file + p + 8;
 
         if (len < 8)
             break;
         if (kind == 0) {
-            uint16_t n = *(const uint16_t *)body;
+            uint16_t n = (uint16_t)(body[0] | (body[1] << 8));
             const uint8_t *q = body + 2;
             for (i = 0; i < n && nnames < 512; i++) {
                 names[nnames++] = q;
                 q += strlen((const char *)q) + 1;
             }
         } else if (kind == 1) {
-            uint32_t n = *(const uint32_t *)body, bad = 0;
-            const uint32_t *offs = (const uint32_t *)(body + 4);
+            uint32_t n = read_word(body), bad = 0;
             for (i = 0; i < n; i++) {
-                if (offs[i] < h->data_off || offs[i] + 4 > h->code_mem) {
+                uint32_t off = read_word(body + 4 + 4*i);
+                if (off < h->data_off || off + 4 > h->code_mem) {
                     bad++;
                     continue;
                 }
-                *(uint32_t *)(load_addr + offs[i]) += (uint32_t)delta;
+                uint8_t *slot = (uint8_t *)(load_addr + off);
+                uint32_t value = read_word(slot) + (uint32_t)delta;
+                memcpy(slot, &value, sizeof(value));
             }
             LOGI("applied %u base relocations (%u outside data)", (unsigned)n, (unsigned)bad);
         } else if (kind >= 2 && kind <= 4) {
-            uint32_t n = *(const uint32_t *)body;
+            uint32_t n = read_word(body);
             const uint8_t *e = body + 4;
             for (i = 0; i < n; i++, e += 6) {
                 uint32_t off = ((uint32_t)(e[0] | e[1] << 8) << 16) | (uint32_t)(e[2] | e[3] << 8);
@@ -126,7 +137,8 @@ int sf_s3e_load(sf_s3e_module *mod, const char *path, uintptr_t load_addr,
                     fn = stub((int)sym, name);
                     mod->unresolved++;
                 }
-                *(uint32_t *)(load_addr + off) = (uint32_t)fn;
+                uint32_t value = (uint32_t)(uintptr_t)fn;
+                memcpy((void *)(load_addr + off), &value, sizeof(value));
             }
             LOGI("filled %u import slots (type %u), %d unresolved so far",
                  (unsigned)n, (unsigned)kind, mod->unresolved);

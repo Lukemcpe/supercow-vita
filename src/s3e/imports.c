@@ -1,5 +1,5 @@
 /* Import resolution: s3e/EGL names map to our shims, GL names map to
- * softfp wrappers (float arguments) or straight to vitaGL. Anything left
+ * softfp wrappers (float arguments) or straight to FluxGL. Anything left
  * over gets a stub that logs its name the first few times it is called
  * and returns 0, so a missing import shows up in the log instead of as a
  * prefetch abort at a NULL slot.
@@ -13,16 +13,21 @@
 /* --- unresolved stubs --------------------------------------------------- */
 
 #define MAX_STUBS 512
-static const char *s_stub_names[MAX_STUBS];
+#if !SF_RELEASE
+/* Names in the XE3U import table belong to the temporary load buffer. */
+static char s_stub_names[MAX_STUBS][80];
 static uint8_t s_stub_hits[MAX_STUBS];
+#endif
 
 static int unresolved_hit(int idx)
 {
+#if !SF_RELEASE
     if (s_stub_hits[idx] < 8) {
         s_stub_hits[idx]++;
         LOGW("UNIMPLEMENTED %s called%s", s_stub_names[idx],
              s_stub_hits[idx] == 8 ? " (silencing)" : "");
     }
+#endif
     return 0;
 }
 
@@ -49,8 +54,12 @@ void *sf_import_stub(int index, const char *name)
 {
     if (index < 0 || index >= MAX_STUBS)
         index = MAX_STUBS - 1;
-    s_stub_names[index] = name;
-    LOGW("unresolved import %s -> logging stub", name);
+#if !SF_RELEASE
+    size_t n = strnlen(name, sizeof(s_stub_names[index]) - 1);
+    memcpy(s_stub_names[index], name, n);
+    s_stub_names[index][n] = 0;
+    LOGV("unresolved import %s -> logging stub", s_stub_names[index]);
+#endif
     return s_stubs[index];
 }
 

@@ -12,6 +12,7 @@
  */
 #include "s3e/s3e_internal.h"
 #include "platform/platform.h"
+#include "loader/s3e_loader.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -45,7 +46,10 @@ static int find_touch(const sf_input *in, int id)
 
 #define CONTROLS_VERSION 6
 #define CONTROLS_COMPATIBLE 2
-#define VPAD_ID 100
+/* The game clears 120 bytes for ten (x,y,down) records. Its touch and
+ * motion handlers index those records directly with id * 12. */
+#define SC_TOUCH_SLOTS 10
+#define VPAD_ID 256   /* Vita touch IDs are unsigned bytes */
 #define CURSOR_ID (VPAD_ID + 5)   /* distinct from real fingers and the gameplay pad */
 static int s_joy_x = 137, s_joy_y = 405, s_joy_r = 65, s_deadzone = 40;
 
@@ -159,7 +163,7 @@ static void ensure_controls(void)
 
 static void add_touch(sf_input *in, int id, int x, int y)
 {
-    if (in->touch_count < SF_MAX_TOUCH) {
+    if (in->touch_count < SC_TOUCH_SLOTS && in->touch_count < SF_MAX_TOUCH) {
         in->touch[in->touch_count].id = id;
         in->touch[in->touch_count].x = x;
         in->touch[in->touch_count].y = y;
@@ -223,20 +227,99 @@ static void add_virtual_touches(sf_input *in, int block_cross)
         dir = !!(b & SF_BTN_RIGHT) - !!(b & SF_BTN_LEFT);
     if (dir < 0) add_touch(in, VPAD_ID,     65, 375);
     if (dir > 0) add_touch(in, VPAD_ID + 1, 165, 375);
-    if (b & (SF_BTN_DOWN | SF_BTN_CIRCLE)) add_touch(in, VPAD_ID + 4, 495, 520);
+    if (b & (SF_BTN_DOWN | SF_BTN_SQUARE)) add_touch(in, VPAD_ID + 4, 495, 520);
     if ((b & SF_BTN_CROSS) && !block_cross) add_touch(in, VPAD_ID + 2, 895, 365);
     if (b & SF_BTN_START) add_touch(in, VPAD_ID + 3, 905,  52);
+}
+
+/* Hardware IDs describe contacts, not game slots. Keep the same slot
+ * until release, even if Vita reorders two fingers. The game registers
+ * both callback families but consumes touch events. Sending an extra
+ * mouse button event would also throttle its queue to one click/frame. */
+static unsigned s_slots[SF_MAX_TOUCH];
+
+static void dispatch_touches(const sf_input *in)
+{
+    unsigned slots[SF_MAX_TOUCH], used = 0;
+    int prev[SF_MAX_TOUCH];
+    for (int i = 0; i < in->touch_count; ++i) {
+        prev[i] = find_touch(&s_prev, in->touch[i].id);
+        if (prev[i] >= 0) {
+            slots[i] = s_slots[prev[i]];
+            used |= 1u << slots[i];
+        }
+    }
+    /* A new tap may reuse a slot only after its previous up event. */
+    for (int i = 0; i < s_prev.touch_count; ++i) {
+        if (used & (1u << s_slots[i])) continue;
+        s3ePointerTouchEvent ev = { s_slots[i], 0, s_prev.touch[i].x, s_prev.touch[i].y };
+        s3ePointerEvent bev = { 1, 0, ev.x, ev.y };
+        if (s_ptr_cb[2].fn) fire(s_ptr_cb[2].fn, s_ptr_cb[2].ud, &ev);
+        else if (!s_slots[i]) fire(s_ptr_cb[0].fn, s_ptr_cb[0].ud, &bev);
+    }
+    for (int i = 0; i < in->touch_count; ++i) {
+        int j = prev[i];
+        if (j < 0) {
+            unsigned slot = 0;
+            /* The source list has at most SC_TOUCH_SLOTS unique IDs. */
+            while (used & (1u << slot)) ++slot;
+            slots[i] = slot;
+            used |= 1u << slot;
+            s3ePointerTouchEvent ev = { slot, 1, in->touch[i].x, in->touch[i].y };
+            s3ePointerEvent bev = { 1, 1, ev.x, ev.y };
+            if (s_ptr_cb[2].fn) fire(s_ptr_cb[2].fn, s_ptr_cb[2].ud, &ev);
+            else if (!slot) fire(s_ptr_cb[0].fn, s_ptr_cb[0].ud, &bev);
+        } else if (s_prev.touch[j].x != in->touch[i].x || s_prev.touch[j].y != in->touch[i].y) {
+            s3ePointerTouchMotionEvent ev = { slots[i], in->touch[i].x, in->touch[i].y };
+            s3ePointerMotionEvent mev = { ev.x, ev.y };
+            if (s_ptr_cb[2].fn) fire(s_ptr_cb[3].fn, s_ptr_cb[3].ud, &ev);
+            else if (!slots[i]) fire(s_ptr_cb[1].fn, s_ptr_cb[1].ud, &mev);
+        }
+    }
+    memcpy(s_slots, slots, in->touch_count * sizeof(slots[0]));
+}
+
+/* The registered s3e key handler queues key 1, mapped to Escape (27)
+ * by the game's input pump. Use both edges, once per physical press. */
+int sc_input_escape(void)
+{
+    if (!s_key_cb[0].fn) return 0;
+    s3eKeyboardEvent ev = { 1, 1 };
+    fire(s_key_cb[0].fn, s_key_cb[0].ud, &ev);
+    ev.pressed = 0;
+    fire(s_key_cb[0].fn, s_key_cb[0].ud, &ev);
+    return 1;
 }
 
 void sf_input_poll(void)
 {
     static uint32_t ignore_buttons;
-    static int ignore_touch;
+    static int ignore_touch, polling;
+    static uint32_t seen_guard;
+    extern volatile uint32_t sc_qguard_hits;
     sf_input in;
-    int i, x = 0, y = 0;
+    int x = 0, y = 0;
 
+    /* A callback may yield before we commit the current sample. */
+    if (polling) return;
+    polling = 1;
     ensure_controls();
     sf_plat_input(&in);
+    /* Filter repeated hardware reports before reserving game slots. */
+    int n = 0;
+    for (int i = 0; i < in.touch_count && n < SC_TOUCH_SLOTS; ++i) {
+        int j = 0;
+        while (j < n && in.touch[j].id != in.touch[i].id) ++j;
+        if (j == n) in.touch[n++] = in.touch[i];
+    }
+    in.touch_count = n;
+#if !SF_RELEASE
+    static unsigned polls, touch_polls, pad_polls, changes;
+    static uint64_t next_report;
+    ++polls;
+    if (in.touch_count) ++touch_polls;
+    if (in.buttons || in.lx > s_deadzone || in.lx < -s_deadzone) ++pad_polls;
+#endif
     int ime = sc_ime_is_active();
     if (ime) {
         sc_ime_poll();
@@ -247,55 +330,48 @@ void sf_input_poll(void)
         memset(&in, 0, sizeof(in));
         sc_stick_dir = 0;
         sc_cursor_suspend();
+        sc_menu_suspend();
     } else {
         ignore_buttons &= in.buttons;
         in.buttons &= ~ignore_buttons;
         if (!in.touch_count) ignore_touch = 0;
         if (ignore_touch) in.touch_count = 0;
     }
-    for (i = 0; i < in.touch_count; ++i)
-        if (in.touch[i].id >= VPAD_ID) in.touch[i].id += 6;
     sc_input_source(&in);
     if (!ime) {
-        int flags = sc_cursor_input(&in, in.buttons & ~s_prev.buttons, s_deadzone, &x, &y);
+        uint32_t raw_buttons = in.buttons;
+        uint32_t pressed = in.buttons & ~s_prev.buttons;
+        int flags = sc_menu_input(&in, pressed, s_deadzone, &x, &y);
         if (!(flags & SC_MENU_INPUT)) add_virtual_touches(&in, flags & SC_BLOCK_CROSS);
         if (flags & SC_CURSOR_PRESS) add_touch(&in, CURSOR_ID, x, y);
+        in.buttons = raw_buttons;
     }
     if ((in.buttons & SF_BTN_SELECT) && !(s_prev.buttons & SF_BTN_SELECT)) {
         sc_toggle_fps();
     }
 
-    /* touch releases */
-    for (i = 0; i < s_prev.touch_count; i++) {
-        if (find_touch(&in, s_prev.touch[i].id) < 0) {
-            s3ePointerTouchEvent ev = { (uint32_t)s_prev.touch[i].id, 0,
-                                        s_prev.touch[i].x, s_prev.touch[i].y };
-            s3ePointerEvent bev = { 1, 0, ev.x, ev.y };
-            fire(s_ptr_cb[2].fn, s_ptr_cb[2].ud, &ev);
-            if (s_prev.touch[i].id == 0 || s_prev.touch[i].id == CURSOR_ID)
-                fire(s_ptr_cb[0].fn, s_ptr_cb[0].ud, &bev);
-        }
+    /* The queue guard may have discarded a press. End held contacts
+     * before sampling them again, keeping SELECT and mode edges intact. */
+    if (seen_guard != sc_qguard_hits) {
+        seen_guard = sc_qguard_hits;
+        in.touch_count = 0;
     }
-    /* presses and moves */
-    for (i = 0; i < in.touch_count; i++) {
-        int j = find_touch(&s_prev, in.touch[i].id);
-        if (j < 0) {
-            /* TOUCH_LOG removed to prevent I/O stutter on rapid taps */
-            s3ePointerTouchEvent ev = { (uint32_t)in.touch[i].id, 1, in.touch[i].x, in.touch[i].y };
-            s3ePointerEvent bev = { 1, 1, ev.x, ev.y };
-            fire(s_ptr_cb[2].fn, s_ptr_cb[2].ud, &ev);
-            if (in.touch[i].id == 0 || in.touch[i].id == CURSOR_ID)
-                fire(s_ptr_cb[0].fn, s_ptr_cb[0].ud, &bev);
-        } else if (s_prev.touch[j].x != in.touch[i].x || s_prev.touch[j].y != in.touch[i].y) {
-            s3ePointerTouchMotionEvent ev = { (uint32_t)in.touch[i].id, in.touch[i].x, in.touch[i].y };
-            s3ePointerMotionEvent mev = { ev.x, ev.y };
-            fire(s_ptr_cb[3].fn, s_ptr_cb[3].ud, &ev);
-            if (in.touch[i].id == 0 || in.touch[i].id == CURSOR_ID)
-                fire(s_ptr_cb[1].fn, s_ptr_cb[1].ud, &mev);
-        }
+#if !SF_RELEASE
+    if (in.touch_count != s_prev.touch_count || in.buttons != s_prev.buttons ||
+        memcmp(in.touch, s_prev.touch, in.touch_count * sizeof(in.touch[0]))) ++changes;
+    uint64_t now = sf_plat_time_us();
+    if (now >= next_report) {
+        unsigned mask = 0;
+        for (int k = 0; k < 4; ++k) if (s_ptr_cb[k].fn) mask |= 1u << k;
+        LOGI("SC_INPUT: polls=%u touch=%u pad=%u changes=%u active=%d cb=%x ime=%d guard=%u",
+             polls, touch_polls, pad_polls, changes, in.touch_count, mask, ime, (unsigned)seen_guard);
+        polls = touch_polls = pad_polls = changes = 0;
+        next_report = now + 5000000;
     }
-
+#endif
+    dispatch_touches(&in);
     s_prev = in;
+    polling = 0;
 }
 
 static int32_t sf_s3ePointerRegister(uint32_t id, s3eCallback fn, void *ud)
@@ -391,6 +467,12 @@ void sc_ime_poll(void)
     SceCommonDialogStatus st;
     if (!sc_ime_active) return;
     st = sceImeDialogGetStatus();
+    if (st == SCE_COMMON_DIALOG_STATUS_NONE) {
+        /* A cancelled system dialog can already have been dismissed. */
+        sc_ime_active = 0;
+        LOGW("IME: dialog disappeared");
+        return;
+    }
     if (st == SCE_COMMON_DIALOG_STATUS_FINISHED) {
         SceImeDialogResult res;
         memset(&res, 0, sizeof(res));

@@ -1,11 +1,16 @@
 Libraries in this port's eboot.bin
 
-The port's own code is MIT licensed (see LICENSE), and its source is at
-https://github.com/franciscoclou/shadowfight2-vita
+Supercow Vita loader
+    https://github.com/Lukemcpe/supercow-vita
+Based on the MIT-licensed Shadow Fight 2 Vita loader (see LICENSE)
+    https://github.com/franciscoclou/shadowfight2-vita
 
-vitaGL, LGPL-3.0 (LGPL-3.0.txt, which builds on GPL-3.0.txt)
+FluxGL 1.1.0, LGPL-3.0-or-later (FluxGL/COPYING.LESSER and FluxGL/COPYING)
+    https://github.com/rivalzigzack/FluxGL
+    commit 61c04eb3394a8e4eaf380edb7c9231892269553b
+    Based on vitaGL by Rinnegatamante and contributors
     https://github.com/Rinnegatamante/vitaGL
-    commit 76f43e6fbe1513cee44118da7ff2c16728c4fed2
+    See FluxGL/CREDITS.md for upstream components and their notices.
 
 vitaShaRK, LGPL-3.0 (LGPL-3.0.txt, which builds on GPL-3.0.txt)
     https://github.com/Rinnegatamante/vitaShaRK
@@ -24,5 +29,7 @@ zlib 1.3.2, zlib licence
 minimp3, CC0-1.0
     https://github.com/lieff/minimp3
 
-To use a modified LGPL library: change it in docker/Dockerfile in the source
-above, run scripts/build.sh release, and install the VPK it makes.
+To rebuild with modified FluxGL sources, edit build-flux-deps/FluxGL
+after the first build and run bash scripts/build_both.sh again.
+For an alternate build tree pass -DSC_FLUXGL_DIR=/path/to/FluxGL to
+CMake after building that library with make -B LEGACY_SHARK=1.

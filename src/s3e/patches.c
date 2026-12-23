@@ -6,6 +6,7 @@
 #include "s3e/game.h"
 #include "loader/s3e_loader.h"
 #include "platform/platform.h"
+#include <string.h>
 
 typedef struct {
     const char *name;
@@ -84,7 +85,6 @@ void sf_apply_patches(const sf_s3e_module *mod)
 volatile uint32_t sc_qguard_hits = 0;
 volatile uint32_t sc_qguard_last_r5 = 0;
 volatile uint32_t sc_qguard_last_r4 = 0;
-static uint8_t *sc_game_base = 0;
 static uint32_t sc_qguard_reported = 0;
 
 __attribute__((target("arm"), naked))
@@ -156,21 +156,126 @@ static void sc_queue_guard(void)
     );
 }
 
-void sc_apply_fps_patch(int fps)
+/* The Paid engine keeps a simulation accumulator at +16 and a separate
+ * elapsed time for rendering at +20. On frames with one or more updates
+ * it zeroes the latter, even if the last update left 1..32 ms unused.
+ * Send that remainder through its own interpolation path (0x3b67c).
+ * Keep the existing 33 ms step, catch-up loop, audio and wall clock. */
+static void sc_install_interpolation(const sf_s3e_module *mod)
 {
-    uint32_t *a1, *a2, v1, v2;
-    if (!sc_game_base) return;
-    a1 = (uint32_t *)(sc_game_base + 0x3b9d0);
-    a2 = (uint32_t *)(sc_game_base + 0x3b9e8);
-    v1 = (fps == 60) ? 0xe2866010u : 0xe2866021u; /* add r6, r6, #16 vs #33 */
-    v2 = (fps == 60) ? 0x0350000fu : 0x03500020u; /* cmpeq r0, #15 vs #32 */
-    if ((*a1 == 0xe2866021u || *a1 == 0xe2866010u) && (*a2 == 0x03500020u || *a2 == 0x0350000fu)) {
-        sf_plat_write_text(a1, &v1, 4); sf_plat_flush(a1, 4);
-        sf_plat_write_text(a2, &v2, 4); sf_plat_flush(a2, 4);
-        LOGI("sc_fps_patch: set %d FPS", fps);
-    } else {
-        LOGW("sc_fps_patch: unexpected words %#x / %#x", (unsigned)*a1, (unsigned)*a2);
+    if (!sc_get_interpolation()) {
+        LOGI("SC_INTERP: disabled by config");
+        return;
     }
+    const uint32_t *w = (const uint32_t *)mod->base;
+    /* The previous wait loop is unreachable once sc_install_pacing
+     * redirects its entry. Only reuse the exact verified tail. */
+    static const uint32_t old_tail[] = {
+        0xe0500004, 0xe0c11005, 0xe3510000, 0x03500020, 0x8affffde,
+        0xebff1281, 0xe0560000, 0x4affffdb, 0xebff124e, 0xeafffff4
+    };
+    static const uint32_t tail[] = {
+        0x1afffec2, /* bne 0x3b4ec: another simulation step is due */
+        0xe5960000, /* ldr r0,[r6]         current scene */
+        0xe5941400, /* ldr r1,[r4,#0x400]  IGamePlay */
+        0xe1500001, /* cmp r0,r1 */
+        0x05d50055, /* ldrbeq r0,[r5,#0x55] pause flag */
+        0x03500000, /* cmpeq r0,#0 */
+        0x1afffec9, /* bne 0x3b520: other scenes and pause */
+        0xe1a06005, /* mov r6,r5           timer state */
+        0xe5960010, /* ldr r0,[r6,#16]     remainder after final step */
+        0xeaffff1d  /* b 0x3b67c: store, divide by step, restore r6, draw */
+    };
+    const uint32_t route = 0xea00012e; /* 0x3b51c -> 0x3b9dc, preserve NZCV */
+    if (w[0x3b9cc/4] != 0xe59fc004 || w[0x3b9d4/4] != 0xeaffffe4 ||
+        w[0x3b438/4] != 0xe59f4278 || w[0x3b444/4] != 0xe08f4004 ||
+        w[0x3b494/4] != 0xe59f6230 || w[0x3b49c/4] != 0xe08f6006 ||
+        w[0x3b4d4/4] != 0xe1a05006 || w[0x3b4e8/4] != 0xe7946002 ||
+        w[0x3b510/4] != 0xe5850010 || w[0x3b514/4] != 0xeb02fad5 ||
+        w[0x3b518/4] != 0xe3500000 || w[0x3b51c/4] != 0x1afffff2 ||
+        w[0x3b520/4] != 0xe3a00000 || w[0x3b65c/4] != 0xeb02f9f6 ||
+        w[0x3b668/4] != 0xe7946003 || w[0x3b66c/4] != 0xeaffffab ||
+        w[0x3b67c/4] != 0xe1a03000 || w[0x3b680/4] != 0xe5863014 ||
+        w[0x3b684/4] != 0xeafffff1 || w[0x3b6b8/4] != 0xcfda8 ||
+        w[0x3b6c4/4] != 0x42040000 || w[0x3b6cc/4] != 0x1219a0 ||
+        w[0x3b6d4/4] != 0x9e4 || w[0x3b6d8/4] != 0xa90 ||
+        w[0x10b5f4/4] != mod->base + 0x18e0d0 ||
+        w[0x10bbd8/4] != mod->base + 0x2007f4 ||
+        w[0x10bc84/4] != mod->base + 0x10cc58 ||
+        memcmp(w+0x3b9dc/4, old_tail, sizeof(old_tail))) {
+        LOGW("SC_INTERP: unknown update loop, leaving original interpolation");
+        return;
+    }
+    void *slot = (void *)(mod->base + 0x3b9dc);
+    void *branch = (void *)(mod->base + 0x3b51c);
+    sf_plat_write_text(slot, tail, sizeof(tail));
+    sf_plat_flush(slot, sizeof(tail));
+    if (memcmp(slot, tail, sizeof(tail))) {
+        LOGW("SC_INTERP: could not install render step");
+        return;
+    }
+    sf_plat_write_text(branch, &route, sizeof(route));
+    sf_plat_flush(branch, sizeof(route));
+    LOGI("SC_INTERP: gameplay remainder enabled");
+}
+
+/* The Android loop does Yield(0), then retries Yield(time_left) until
+ * its integer 33 ms deadline. Keep its input pump, clock, simulation and
+ * render calls intact. Only the loop tail uses the Vita display clock. */
+static void sc_install_pacing(const sf_s3e_module *mod)
+{
+    const uint32_t *w = (const uint32_t *)mod->base;
+    if (w[0x3b98c/4] != 0xebff129a || w[0x3b998/4] != 0xebfffea3 ||
+        w[0x3b9cc/4] != 0xe3a00000 || w[0x3b9d0/4] != 0xe2866021 ||
+        w[0x3b9d4/4] != 0xebff1258 || w[0x3b9d8/4] != 0xebff1287 ||
+        w[0x3b9ec/4] != 0x8affffde || w[0x3b9fc/4] != 0xebff124e ||
+        w[0x3ba00/4] != 0xeafffff4) {
+        LOGW("SC_PACE: unknown frame loop, keeping native timing");
+        return;
+    }
+    const uint32_t call[] = {
+        0xe59fc004, /* ldr ip, [pc, #4] */
+        0xe12fff3c, /* blx ip */
+        0xeaffffe4, /* b 0x3b96c (next iteration) */
+        (uint32_t)(uintptr_t)sc_frame_yield
+    };
+    void *at = (void *)(mod->base + 0x3b9cc);
+    sf_plat_write_text(at, call, sizeof(call));
+    sf_plat_flush(at, sizeof(call));
+    LOGI("SC_PACE: display clock, target=%d", sc_get_target_fps());
+    sc_install_interpolation(mod);
+}
+
+/* The game uses integer implementations of single-precision arithmetic.
+ * The loader is built with VFP. Preserve its caller's core-register ABI,
+ * including the subtraction entries that flip a sign then enter fadd. */
+static SOFTFP float sc_fadd(float a, float b) { return a + b; }
+static SOFTFP float sc_fmul(float a, float b) { return a * b; }
+static SOFTFP float sc_fdiv(float a, float b) { return a / b; }
+
+static void sc_install_vfp(const sf_s3e_module *mod)
+{
+    const uint32_t *w = (const uint32_t *)mod->base;
+    if (!sc_get_vfp_math()) return;
+    /* Multiplication and division have identical first five words. */
+    if (w[0xf9a5c/4] != 0xe2211102 || w[0xf9a60/4] != 0xe1b02080 ||
+        w[0xf9a64/4] != 0x11b03081 || w[0xf9a68/4] != 0x11320003 ||
+        w[0xf9ca4/4] != 0xe3a0c0ff || w[0xf9ca8/4] != 0xe01c2ba0 ||
+        w[0xf9cbc/4] != 0xe0822003 || w[0xf9e3c/4] != 0xe3a0c0ff ||
+        w[0xf9e40/4] != 0xe01c2ba0 || w[0xf9e54/4] != 0xe0422003) {
+        LOGW("SC_VFP: unrecognized float helpers");
+        return;
+    }
+    static const struct { uint32_t off; SOFTFP float (*fn)(float, float); } ops[] = {
+        {0xf9a60, sc_fadd}, {0xf9ca4, sc_fmul}, {0xf9e3c, sc_fdiv}
+    };
+    for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
+        const uint32_t jump[] = {0xe51ff004, (uint32_t)(uintptr_t)ops[i].fn};
+        void *at = (void *)(mod->base + ops[i].off);
+        sf_plat_write_text(at, jump, sizeof(jump));
+        sf_plat_flush(at, sizeof(jump));
+    }
+    LOGI("SC_VFP: hardware float enabled");
 }
 
 void sc_qguard_poll(void)
@@ -191,12 +296,39 @@ void sc_qguard_poll(void)
     }
 }
 
-extern int sc_get_target_fps(void);
+
+/* The two FireObj emission loops use these literals for both the
+ * comparison and the subtraction. Change only the intervals, leaving
+ * collision, damage, frame timing and all other emitters alone. */
+static void sc_apply_fire_density(const sf_s3e_module *mod)
+{
+    int density = sc_get_fire_particles();
+    if (density < 25 || density >= 100) return;
+    if (!mod->base || mod->hdr.base != 0x4a000000 || mod->hdr.version != 0x42500 ||
+        mod->hdr.code_file != 0x10cae8 || mod->text_size != 0x108000) return;
+
+    const uint32_t *code = (const uint32_t *)mod->base;
+    if (code[0x3e2c/4] != 0xe92d41f0 ||
+        code[0x3e9c/4] != 0xe59f1114 || code[0x3f08/4] != 0xe59f10a8 ||
+        code[0x3f10/4] != 0xe59f10a0 || code[0x3f2c/4] != 0xe59f1088 ||
+        code[0x3f8c/4] != 0xe59f1028 || code[0x3f94/4] != 0xe59f1020 ||
+        code[0x3efc/4] != 0xe3a01016 || code[0x3f00/4] != 0xeb01d5f6 ||
+        code[0x3f80/4] != 0xe3a01018 || code[0x3f84/4] != 0xeb01d5d5 ||
+        code[0x3fb8/4] != sf_f32(70.0f) || code[0x3fbc/4] != sf_f32(100.0f)) {
+        LOGW("SC_FIRE: unrecognized emitter, keeping original density");
+        return;
+    }
+    float interval[2] = { 7000.0f / density, 10000.0f / density };
+    void *at = (void *)(mod->base + 0x3fb8);
+    sf_plat_write_text(at, interval, sizeof(interval));
+    sf_plat_flush(at, sizeof(interval));
+    LOGI("SC_FIRE: density=%d%%", density);
+}
 
 void sc_apply_patches(const sf_s3e_module *mod)
 {
+    if (!mod->base || mod->text_size < 0x515e4) return;
     uint32_t *at = (uint32_t *)(mod->base + 0x515dc);
-    sc_game_base = (uint8_t *)mod->base;
     if (mod->base == 0x98000000u && at[0] == 0xe5953004u && at[1] == 0xe3530007u) {
         uint32_t jmp[2] = { 0xe51ff004u, (uint32_t)sc_queue_guard };
         sf_plat_write_text(at, jmp, 8);
@@ -205,5 +337,11 @@ void sc_apply_patches(const sf_s3e_module *mod)
     } else {
         LOGW("sc_qguard: skipped (base=%p w0=%#x w1=%#x)", (void *)mod->base, (unsigned)at[0], (unsigned)at[1]);
     }
-    sc_apply_fps_patch(sc_get_target_fps());
+    if (mod->hdr.version == 0x42500 && mod->hdr.base == 0x4a000000 &&
+        mod->hdr.code_file == 0x10cae8 && mod->hdr.code_mem == 0x26d558 &&
+        mod->text_size == 0x108000) {
+        sc_install_pacing(mod);
+        sc_install_vfp(mod);
+    }
+    sc_apply_fire_density(mod);
 }
